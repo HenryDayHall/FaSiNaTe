@@ -11,6 +11,9 @@ Everything is written under paths.data_dir:
       its samples, geant4 and geant4_2) and .root for the models, EDM4hep all
   rec_output/<scenario>/<simulator>/<input><sample>_REC.edm4hep.root
       each simulation reconstructed, with _AIDA.root, _PfoAnalysis.root and .log
+  particles/<scenario>/<simulator>/<input><sample>.npz        the reconstructed particles of
+      each reconstruction of the scenarios in extract.scenarios (the extract
+      stage, which the agent tool, fasinate_mcp, uses), with .log
   observables/<simulator><sample>.npz                         each simulator's measurements
   observables/plots/<observable>_<profile>__<scenario><sample>.<format>
   observables/plots/metrics<sample>.csv                       the figures and metrics,
@@ -75,6 +78,8 @@ PHYSICS_INPUT_DIR = "input_physics_samples"
 INPUT_FOLDERS = (INPUT_DIR, PHYSICS_INPUT_DIR)
 SIM_DIR = "sim_output"
 REC_DIR = "rec_output"
+# The reconstructed particles of the scenarios that the extract stage extracts
+PARTICLES_DIR = "particles"
 OBSERVABLES_DIR = "observables"
 PLOTS_DIR = "plots"
 # The timing benchmark's results (ddml_timing/, which names what goes in it)
@@ -91,7 +96,7 @@ TIMING_RESULT, TIMING_EVENTS, TIMING_LOG, TIMING_FAILED = (".json", ".events.csv
 # kinds of node
 TIMING_SUBMISSIONS = "slurm"
 # The folders the harness keeps for itself, which no inputs may go in
-RESERVED_FOLDERS = (SIM_DIR, REC_DIR, OBSERVABLES_DIR, "slurm", TIMING_DIR)
+RESERVED_FOLDERS = (SIM_DIR, REC_DIR, PARTICLES_DIR, OBSERVABLES_DIR, "slurm", TIMING_DIR)
 
 # The reference simulator, which no model may be named after
 GEANT4 = "geant4"
@@ -455,6 +460,18 @@ class Layout(object):
         else:
             scenario, simulator = CUSTOM_SCENARIO, GIVEN_FILES
         return scenario, simulator, os.path.join(self.rec_dir, scenario, simulator, stem)
+
+    # The reconstructed particles (the extract stage)
+
+    @property
+    def particles_dir(self):
+        return os.path.join(self.data_dir, PARTICLES_DIR)
+
+    def particles(self, scenario, simulator, input_file, seed=None):
+        """The reconstructed particles of an input's reconstruction, as flat
+        arrays (ddml_bench/stages/extract.py), with <name>.log beside it."""
+        return os.path.join(self.particles_dir, scenario, simulator,
+                            self.sample_name(input_file, seed, scenario) + ".npz")
 
     # The measurements, and their plots
 

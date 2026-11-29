@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The agent tool's MCP server (fasinate_mcp/, docs/agent.md): particle guns
+# through the pipeline, for an agent harness such as opencode in opencode-c's
+# box, which reaches it through Caddy on a unix socket.
+#
+# Usage: scripts/fasinate-mcp --socket PATH [--results-dir DIR] [--box-path /work]
+#        scripts/fasinate-mcp --check     the settings, and the plan of a small request
+#        scripts/fasinate-mcp --help      every option
+#
+# It runs in a Python environment of its own, fasinate_mcp/pyproject.toml
+# (pinned by fasinate_mcp/uv.lock), which uv makes in fasinate_mcp/.venv on
+# the first run (a minute or so): the MCP SDK needs Python 3.10 or newer, and
+# the pipeline is planned with the 3.9 of EL9 login nodes. With
+# FASINATE_MCP_PYTHON set, that Python runs it instead; it needs the packages
+# pyproject.toml lists. The configuration is read as every script reads it
+# (configs/local.yaml, $FASINATE_CONFIG); its agent section has the caps.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(dirname "$here")
+project=$repo/fasinate_mcp
+
+if [[ -n ${FASINATE_MCP_PYTHON:-} ]]; then
+    python=$FASINATE_MCP_PYTHON
+else
+    if ! command -v uv >/dev/null; then
+        echo "fasinate-mcp: uv isn't on PATH; install it (https://docs.astral.sh/uv/, e.g." \
+            "curl -LsSf https://astral.sh/uv/install.sh | sh), or set FASINATE_MCP_PYTHON to" \
+            "a Python 3.10+ with the packages of $project/pyproject.toml" >&2
+        exit 1
+    fi
+    # Made, or brought in line with uv.lock; quiet, as the launcher's terminal
+    # belongs to the agent's interface
+    uv sync --project "$project" --frozen --quiet >&2
+    python=$project/.venv/bin/python
+fi
+
+PYTHONPATH=$repo${PYTHONPATH:+:$PYTHONPATH} exec "$python" -m fasinate_mcp "$@"

@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
 """A stand-in for slurm's squeue, for the tests: the pending jobs of the fake
-sbatch, as squeue -h -o '%i|%T|%r' lists them."""
+sbatch, as squeue -h -o FORMAT lists them, FORMAT being fields separated by |:
+%i (the job's ID), %T (its state), %r (why it waits), %j (its name), %M (the
+time it has run) and %k (its comment)."""
 
 import json
 import os
 import sys
 
 state_file = os.path.join(os.environ["FAKE_SLURM_DIR"], "jobs.json")
-if "-o" not in sys.argv or sys.argv[sys.argv.index("-o") + 1] != "%i|%T|%r":
-    print("squeue (fake): only -o '%i|%T|%r'", file=sys.stderr)
+FIELDS = ("%i", "%T", "%r", "%j", "%M", "%k")
+fields = sys.argv[sys.argv.index("-o") + 1].split("|") if "-o" in sys.argv else []
+if not fields or any(field not in FIELDS for field in fields):
+    print("squeue (fake): only -o with %s, separated by |" % " ".join(FIELDS), file=sys.stderr)
     sys.exit(1)
+
+
+def option(job, name):
+    for arg in job["options"]:
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1:]
+    return ""
+
+
 jobs = {}
 if os.path.exists(state_file):
     with open(state_file) as stream:
@@ -22,4 +35,6 @@ for job in sorted(jobs.values(), key=lambda j: int(j["id"])):
         reason = "DependencyNeverSatisfied"
     else:
         reason = "Dependency" if job["after"] else "Priority"
-    print("%s|PENDING|%s" % (job["id"], reason))
+    values = {"%i": job["id"], "%T": "PENDING", "%r": reason, "%j": option(job, "--job-name"),
+              "%M": "0:00", "%k": option(job, "--comment")}
+    print("|".join(values[field] for field in fields))

@@ -1,0 +1,18 @@
+# The Python environment of the agent tool's MCP server (scripts/fasinate-mcp
+# makes it with uv, in fasinate_mcp/.venv). It isn't a package: the server
+# runs from the repository, beside ddml_bench, whose planning stays on the
+# Python 3.9 of EL9 login nodes, while the MCP SDK needs 3.10 or newer.
+[project]
+name = "fasinate-mcp"
+version = "0.1.0"
+description = "FaSiNaTe's agent tool: an MCP server that runs particle guns through the pipeline"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.3,<3",
+    "pyyaml>=6",
+    "numpy>=1.24",
+    "uvicorn>=0.31",
+]
+
+[tool.uv]
+package = false

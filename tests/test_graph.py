@@ -499,10 +499,11 @@ def test_a_scenario_without_all_its_inputs_is_left_out(no_taus):
 
 
 def test_a_disabled_scenario_isnt_in_the_plan(configured):
-    """The tests' configuration disables tau_pairs."""
+    """The tests' configuration disables tau_pairs (and the default one the
+    agent tool's scenario, agent_gun, which only its runs enable)."""
     plan = make_plan()
     assert [group["scenario"] for group in plan["scenarios"]] == ["single_photon", "di_photon"]
-    assert plan["disabled"] == ["tau_pairs"]
+    assert plan["disabled"] == ["tau_pairs", "agent_gun"]
     assert "pi0" not in plan["observables"]["observables"]
     with pytest.raises(PlanError, match=r"the scenario tau_pairs is disabled \(scenarios"):
         make_plan(scenarios=["tau_pairs"])

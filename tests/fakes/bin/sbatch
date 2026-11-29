@@ -8,9 +8,16 @@ folder of --chdir with its output in --output, unless a job it depends on
 (--dependency=afterok:...) failed or was cancelled: then, with
 --kill-on-invalid-dep=yes, it is cancelled. With FAKE_SLURM_MODE=queue it
 leaves the job pending, for `sbatch --drain` (the tests' own option) to run
-the pending jobs later, in order. squeue lists the jobs still pending.
+the pending jobs later, in order. squeue lists the jobs still pending, and
+scancel cancels them.
+
+A dependency may also be singleton (--dependency=singleton,afterok:...), as
+the agent tool's jobs have: the jobs run one at a time, in order, anyway.
+With --test-only it submits nothing, and says when the job would start, as
+sbatch does.
 """
 
+import datetime
 import fcntl
 import json
 import os
@@ -72,16 +79,26 @@ def main(args):
         drain(state)
         save(state)
         return 0
+    if "--test-only" in args:
+        start = datetime.datetime.now() + datetime.timedelta(minutes=5)
+        print("sbatch: Job %d to start at %s using 1 processors on nodes fake01 in partition "
+              "fake" % (state["next"], start.strftime("%Y-%m-%dT%H:%M:%S")), file=sys.stderr)
+        return 0
     job = {"options": [], "after": [], "kill": False, "chdir": os.getcwd(), "output": None}
     i = 0
     while i < len(args) and args[i].startswith("-"):
         arg = args[i]
         if arg.startswith("--dependency="):
-            kind, _, ids = arg[len("--dependency="):].partition(":")
-            if kind != "afterok":
-                print("sbatch (fake): only afterok dependencies, not %s" % arg, file=sys.stderr)
-                return 1
-            job["after"] = ids.split(":")
+            for part in arg[len("--dependency="):].split(","):
+                kind, _, ids = part.partition(":")
+                if kind == "singleton" and not ids:
+                    job["singleton"] = True
+                elif kind == "afterok" and ids:
+                    job["after"] += ids.split(":")
+                else:
+                    print("sbatch (fake): only afterok and singleton dependencies, not %s"
+                          % arg, file=sys.stderr)
+                    return 1
         elif arg == "--kill-on-invalid-dep=yes":
             job["kill"] = True
         elif arg.startswith("--output="):

@@ -322,6 +322,19 @@ for event in events:
         pfo_pdgs.append(2112)
     columns["PandoraPFOs.energy"].append(pfo_energies)
     columns["PandoraPFOs.PDG"].append(pfo_pdgs)
+    # Each along the incident particles' direction
+    direction = np.sum([np.asarray(p["momentum"], dtype=float) for p in incident], axis=0)
+    direction = direction / np.linalg.norm(direction)
+    for i, c in enumerate("xyz"):
+        columns.setdefault("PandoraPFOs.momentum." + c, []).append(
+            [float(e * direction[i]) for e in pfo_energies])
+
+# What else ILD's PandoraPFOs have: each particle's mass and charge, by its PDG code
+PFO_MASSES = {22: 0.0, 2112: 0.93957, 211: 0.13957}
+columns["PandoraPFOs.mass"] = [[PFO_MASSES.get(abs(p), 0.0) for p in event]
+                               for event in columns["PandoraPFOs.PDG"]]
+columns["PandoraPFOs.charge"] = [[float(np.sign(p)) if abs(p) == 211 else 0.0 for p in event]
+                                 for event in columns["PandoraPFOs.PDG"]]
 
 types = {"MCParticles.generatorStatus": np.int32, "MCParticles.PDG": np.int32,
          "MCParticles.momentum.x": np.float32, "MCParticles.momentum.y": np.float32,
