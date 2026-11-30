@@ -18,6 +18,9 @@ ddml_bench/
 │   ├── generate.py     stage 1
 │   ├── simulate.py     stages 2 (geant4) and 3 (models)
 │   ├── reconstruct.py  stage 4
+│   ├── extract.py      the reconstructed particles of the scenarios in
+│   │                   extract.scenarios (none of the benchmark's; the agent
+│   │                   tool's, docs/agent.md)
 │   ├── observables.py  stage 5 (the measuring itself is in measure.py)
 │   └── plot.py         stage 6 (the figures and metrics are in plot.py, the
 │                       Pareto fronts against the timing table in pareto.py)
@@ -318,6 +321,13 @@ for real), pyLCIO, DDML's Python package, and slurm's `sbatch` and `squeue`
 [development.md](development.md#tests); CI runs them on every push.
 
 ## The timing benchmark
+
+`fasinate_mcp/` is another, the agent tool ([agent.md](agent.md)): an MCP
+server that plans an agent's particle guns with `make_plan()`, as a scenario
+of the configuration (`agent_gun`) in a configuration and data folder of each
+request's own, finds what is done with `Graph(plan).find_status()`, and
+submits the tasks as the slurm executor's jobs, in lanes, within the caps of
+the configuration's `agent` section.
 
 `ddml_timing/` is a workflow of its own beside the harness: the time per event
 of each simulator on each scenario's inputs, on CPU and GPU nodes, in slurm jobs

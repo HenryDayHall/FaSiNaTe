@@ -1,0 +1,15 @@
+Bootstrap: docker
+From: tollerort.desy.de/it-rs/opencode-c:latest
+
+# opencode-c's box, with Python and numpy for analysing the particles of
+# FaSiNaTe's agent tool (docs/agent.md), as Dockerfile beside this, for
+# apptainer:
+#
+#   apptainer build fasinate-box.sif fasinate_mcp/box/fasinate-box.def
+#   "$OPENCODE_C"/start_apptainer --image fasinate-box.sif --hook ...
+#
+# (with --fakeroot where the site needs it for builds)
+
+%post
+    microdnf install -y python3 python3-numpy
+    microdnf clean all

@@ -22,6 +22,7 @@ Each stage is a class in [`ddml_bench/stages/`](../ddml_bench/stages/) that adds
 
 ```bash
 python3 -m pip install pyyaml numpy awkward uproot matplotlib h5py particle pytest
+python3 -m pip install mcp   # Python 3.10+: the agent tool's server over a socket, else skipped
 python3 -m pytest tests
 ```
 
@@ -53,7 +54,8 @@ The tests run the scripts end to end, `pipeline.sh` and `slurm_pipeline.sh` incl
 ├── unused_models/                      # model descriptions kept out of the runs
 ├── ddml_bench/                         # the harness: layout, stages, task graph, executors
 ├── ddml_timing/                        # the timing benchmark (docs/timing.md)
-├── scripts/                            # building, the environment launcher, the steering files, ddml-bench, ddml-timing
+├── fasinate_mcp/                       # the agent tool, an MCP server, and its Python environment (docs/agent.md)
+├── scripts/                            # building, the environment launcher, the steering files, ddml-bench, ddml-timing, fasinate-mcp
 ├── tests/                              # the tests, with the fakes they run the pipeline on
 └── docs/                               # the documentation beyond the README, and its figures
 ```

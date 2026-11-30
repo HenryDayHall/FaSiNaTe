@@ -77,6 +77,10 @@ The simulations are reconstructed with ILD's standard reconstruction under Gaudi
 
 It reconstructs the simulations of the scenarios' inputs, by Geant4 and by every model, each in the detector it was simulated in (`--compact FILE` overrides this). Each `<name>.root` becomes `<name>_REC.edm4hep.root`, alongside `<name>_AIDA.root`, `<name>_PfoAnalysis.root` and the log. With `-n N` it reconstructs the simulations of the first N events, `<input>_n<N>`, whole; simulation files can also be given directly, and `-s custom` reconstructs what was simulated with `-i`. `--noBeamCalReco` is always passed, and `--usingParticleGun` for particle-gun scenarios (not for the physics samples); further arguments for `ILDReconstruction.py` go in `reconstruction.extra_args` (e.g. `[--lcioOutput, "on"]` to also write LCIO). As with simulation, outputs appear only once complete, and existing ones, and those nothing needs, are skipped unless `--force` is given (a simulation file given is reconstructed even if nothing needs it).
 
+### Extracting the particles
+
+Outside the benchmark's six stages, `extract` writes the reconstructed particles (PandoraPFOs) of each reconstruction of the scenarios in `extract.scenarios`, with each event's true particle, as flat arrays in `particles/<scenario>/<simulator>/<name>.npz`, which numpy alone reads. No scenario of the benchmark is extracted, so the pipeline's runs don't have the stage; the agent tool ([agent.md](agent.md)) extracts its own particle guns with it, and deletes what it extracted them from (`extract.delete_made_from`, unless an observable measures the scenario).
+
 ## 5. Measure the observables
 
 `observables_from_reconstruction.sh` measures every observable in the configuration for each simulator whose reconstruction is finished, i.e. every input of every scenario the observables use has its `_REC.edm4hep.root`.

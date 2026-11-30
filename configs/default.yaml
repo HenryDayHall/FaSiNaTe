@@ -270,6 +270,47 @@ scenarios:
     simulation_seeds: [42, 1764, 74088]
     one_seed_per_input: true
 
+  # Not part of the benchmark: the particle gun of the agent tool
+  # (fasinate_mcp, docs/agent.md), which runs a gun an agent asks for through
+  # the pipeline. Each request gets a configuration of its own, which enables
+  # this scenario alone, sets these options of the gun (ILD_Particle_Gun.py;
+  # null leaves an option out), and gives the request a data folder of its own
+  # in agent.data_dir; the extract stage then writes the reconstructed
+  # particles of each segment (extract, below).
+  agent_gun:
+    enabled: false
+    input:
+      type: particle_gun
+      folder: input_agent_gun
+      pid: 22
+      n_events: 100
+      # GeV: a fixed energy, or the range of a uniform one
+      energy: 10
+      energy_min_max: null
+      # Degrees, in the global ILD frame: fixed, or a range
+      theta: 90
+      theta_min_max: null
+      phi: 90
+      phi_min_max: null
+      gun_from_ip: true
+      distribution: spherical
+      seed: 0
+      segments: 1
+    simulation_seeds: null
+
+# The reconstructed particles of each reconstruction of these scenarios, as
+# flat arrays in particles/<scenario>/<simulator>/<name>.npz of paths.data_dir
+# (the extract stage, ddml_bench/stages/extract.py), which numpy alone reads.
+# None of the benchmark's scenarios: the agent tool (fasinate_mcp) extracts its
+# own, agent_gun.
+extract:
+  scenarios: []
+  # The reconstructed particles: PandoraPFA's particle flow objects
+  particle_collection: PandoraPFOs
+  # Once a reconstruction's particles are written, delete it and its
+  # simulation (their logs stay), unless an observable measures the scenario
+  delete_made_from: true
+
 # Measured on the reconstructed events of each simulator by
 # ./observables_from_reconstruction.sh, which writes the numbers each plot
 # needs to <paths.data_dir>/observables/<simulator>.npz, and plotted against
@@ -649,6 +690,11 @@ slurm:
       constraint: "EPYC&7402"
       time: "2-00:00:00"
       sbatch_args: []
+    extract:
+      partition: maxcpu
+      constraint: null
+      time: "04:00:00"
+      sbatch_args: []
     observables:
       partition: maxcpu
       constraint: null
@@ -659,3 +705,72 @@ slurm:
       constraint: null
       time: "01:00:00"
       sbatch_args: []
+
+# The agent tool (fasinate_mcp, scripts/fasinate-mcp, docs/agent.md): an MCP
+# server that an agent harness, such as opencode in opencode-c's box, asks to
+# run particle guns through the pipeline (the scenario agent_gun). It runs on
+# the login node as the user who starts it, and submits each request's tasks
+# as that user's slurm jobs, with their slurm settings above, holding the
+# agent to these limits itself, as slurm can't tell its jobs from the user's.
+agent:
+  # Each request's inputs, simulations, reconstructions and particles, and the
+  # server's records: outside the benchmark's own data folder, on a file
+  # system the compute nodes see. The agent's box can't see it.
+  data_dir: ${paths.data_dir}_agent
+  # What the agent's jobs still to run (pending, and the rest of each running
+  # one) may add up to with a new request's, by the estimate: CPU hours, and
+  # jobs in the queue. A request over them is refused.
+  max_outstanding_cpu_hours: 24
+  max_queued_jobs: 100
+  # The agent's jobs run at most this many at once, one in each lane
+  # (sbatch --dependency=singleton on the lane's job name), so that the user
+  # keeps the rest of their running jobs (8 at once on Maxwell's CPU nodes)
+  lanes: 6
+  # The agent's jobs are nicer than the user's own, so that where both wait,
+  # the user's start first (users can raise their jobs' nice value only)
+  nice: 100
+  # Each job's time limit: its estimate times this, and at least so many
+  # minutes (and at most its stage's time in slurm.stages)
+  time_limit_margin: 1.5
+  min_time_minutes: 15
+  # A request is split into segments (input.segments), each simulated in a job
+  # of its own, so that each simulation takes about this many CPU hours, in at
+  # most `lanes` segments; unless it sets events_per_job, which may make up to
+  # max_queued_jobs / 4 segments (of 4 jobs each)
+  segment_hours: 1.0
+  # A hard limit on the events of a request; null leaves it to the caps
+  max_events: null
+  # The particles a request may fire (PDG codes), and their highest energy (GeV)
+  allowed_pdg: [22, 11, -11, 13, -13, 211, -211, 321, -321, 130, 2112, 2212]
+  max_energy_gev: 250
+  # A request to a model outside the box it is valid in (its description's
+  # particle and training ranges of energy and direction): flag it in the
+  # estimate (validity), or refuse to submit it
+  outside_validity: flag
+  # The agent's data folder may hold this many GB, and its file system must
+  # keep min_free_gb free, for a request to be submitted
+  max_data_gb: 200
+  min_free_gb: 50
+  # A run's folder is deleted this many days after it last changed, once its
+  # jobs are finished (the copy of its particles in the launch folder stays)
+  results_ttl_days: 30
+  # The estimate of a request beyond the timing table (timing/summary.csv in
+  # paths.data_dir, whose single-photon rows give each simulator's seconds per
+  # event against the energy), the reconstructions' logs there (their seconds
+  # per event), and low_cost.estimate (where there are neither)
+  estimate:
+    # Seconds each job takes beyond its events: the environment (container,
+    # setup.sh) and the program's own start
+    fixed_s:
+      generate: 60
+      simulate: 120
+      reconstruct: 90
+      extract: 60
+    # Seconds per event of the stages the timing benchmark doesn't time
+    per_event_s:
+      generate: 0.002
+      extract: 0.001
+    # Geant4's seconds per event of a photon of E GeV, a + b E, where the
+    # timing table has no Geant4 rows: [a, b], a guess (its estimates are
+    # marked unknown)
+    geant4_fallback: [0.5, 0.08]

@@ -181,6 +181,10 @@ Every script takes `--help`, and stages 1–5 take `--dry-run` to show what is d
 
 More: [running.md](docs/running.md) (options, configuration, environment, where the data goes) · [stages.md](docs/stages.md) (each stage, the observables, the figures) · [published.md](docs/published.md) (published data) · [timing.md](docs/timing.md) (the timing benchmark) · [development.md](docs/development.md) (extending, tests, layout)
 
+## The agent tool
+
+An agent (opencode in [opencode-c](https://github.com/HenryDayHall/opencode-c)'s box, or any MCP client) can ask for particle guns through the full chain itself: `scripts/fasinate-mcp` is an MCP server that plans each request as the pipeline does, submits it as your slurm jobs within caps of CPU hours and jobs, and hands back the reconstructed particles as an `.npz` file. [agent.md](docs/agent.md) has how it works and how to run it.
+
 ## Credits
 
 FaSiNaTe grew out of an analysis chain for CaloClouds-style models in full simulation and reconstruction, originally written by Peter McKeown, Anatolii Korol and Henry Day-Hall. The fast simulation runs through [DDML](https://github.com/key4hep/DDML), and the benchmark design follows *"A First Full Physics Benchmark for Highly Granular Calorimeter Surrogates"*.

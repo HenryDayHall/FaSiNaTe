@@ -36,6 +36,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install what the pipeline's Python uses
         run: python -m pip install pyyaml numpy awkward uproot matplotlib h5py particle pytest
+      # The agent tool's MCP server needs Python 3.10+; on 3.9 its test over a
+      # socket is skipped, and the rest of the tool is tested all the same
+      - name: Install the MCP SDK, for the agent tool's server
+        if: ${{ matrix.python != '3.9' }}
+        run: python -m pip install "mcp>=2.3,<3" uvicorn
       - name: Run the tests
         # in a folder of their own, to keep the pipeline test's plots
         run: python -m pytest -q tests --basetemp="$RUNNER_TEMP/pytest"
@@ -66,4 +71,5 @@ jobs:
           shellcheck -x --shell=bash pipeline.sh slurm_pipeline.sh slurm_simulate_geant4.sh \
             generate_input.sh simulate_geant4.sh simulate_models.sh reconstruct_simulation.sh \
             observables_from_reconstruction.sh plot_observables.sh setup.sh scripts/*.sh \
-            slurm_timing.sh timing.sh timing_summary.sh low_cost.sh update_leaderboard.sh
+            slurm_timing.sh timing.sh timing_summary.sh low_cost.sh \
+            scripts/fasinate-mcp fasinate_mcp/opencode-c.sh update_leaderboard.sh

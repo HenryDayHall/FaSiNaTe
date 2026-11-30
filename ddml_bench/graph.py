@@ -69,6 +69,7 @@ from .models import ModelError, load_models, reference, second_reference
 from .scenarios import INPUT_TYPES, scenario_inputs
 from .stages import BY_NAME, STAGE_NAMES, STAGES, StageError
 from .stages import reconstruct
+from .stages.extract import settings_of as extract_settings
 
 DONE, TODO, BLOCKED, UNNEEDED, UNSELECTED = "done", "todo", "blocked", "unneeded", "unselected"
 STATUSES = (DONE, TODO, BLOCKED, UNNEEDED, UNSELECTED)
@@ -273,6 +274,13 @@ def make_plan(simulators=(), scenarios=(), stages=(), events=None, force=(), inp
         raise PlanError("the observables are measured on the EDM4hep reconstructions, but "
                         "reconstruction.extra_args has --lcioOutput only")
 
+    # The reconstructed particles of the scenarios that the extract stage
+    # extracts (none of the benchmark's; the agent tool's, fasinate_mcp)
+    try:
+        extract = extract_settings(config, configured, disabled)
+    except StageError as error:
+        raise PlanError(str(error))
+
     published = published_settings(config)
 
     settings = config.get("slurm") or {}
@@ -303,6 +311,7 @@ def make_plan(simulators=(), scenarios=(), stages=(), events=None, force=(), inp
         "compact": dict((sim["name"], sim["compact_file"]) for sim in [geant4, second] + models),
         "reconstruction": reconstruction,
         "observables": {"observables": observables, "scenarios": measured},
+        "extract": extract,
         "published": published,
         "slurm": settings,
     }

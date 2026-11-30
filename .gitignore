@@ -14,3 +14,7 @@ configs/local.yaml
 __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
+
+# the agent tool: its Python environment, and its data by default
+/fasinate_mcp/.venv/
+/data_agent/

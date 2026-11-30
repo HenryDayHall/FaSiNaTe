@@ -62,7 +62,9 @@ def report_stages(out, tasks, queued=None, left_out=()):
     columns += ["blocked", "not needed", "not selected"]
     out("ddml-bench: what each stage has done, and has to do:")
     out("  %-12s" % "stage" + "".join(" %*s" % (max(len(c), 6), c) for c in columns))
-    for stage in STAGE_NAMES:
+    # (A stage with no tasks at all, such as extract in the benchmark's own
+    # runs, has no row)
+    for stage in [s for s in STAGE_NAMES if any(task["stage"] == s for task in tasks)]:
         counts = dict((status, 0) for status in (DONE, TODO, BLOCKED, UNNEEDED, UNSELECTED))
         waiting = fetched = 0
         for task in tasks:
