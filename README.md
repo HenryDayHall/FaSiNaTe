@@ -10,7 +10,9 @@ FaSiNaTe benchmarks generative fast-simulation models of calorimeter showers in 
   <img src="docs/images/radial_profile_r30__single_photon.png" alt="Radial shower profile out to 30 mm, CaloClouds3 against Geant4" width="42%">
 </p>
 
-*Single photons of 10–100 GeV, CaloClouds3 (orange) against Geant4 (grey), with the relative deviation below.
+*Single photons of 10–100 GeV, CaloClouds3 (orange) against Geant4 (grey), with the relative deviation below*
+
+See our most recent results on the [leader board](./leaderboard.html).
 
 More: [the stages, observables and figures](docs/stages.md) · [the models](docs/models.md)
 
