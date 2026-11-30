@@ -437,11 +437,21 @@ class Estimator(object):
     # A request's segments, and the cost of its jobs
 
     def segments(self, request, rates):
-        """How many segments the request's events go in: each simulation of
-        about agent.segment_hours, in at most agent.lanes of them."""
+        """How many segments the request's events go in: as many as its
+        events_per_job makes, or else each simulation of about
+        agent.segment_hours, in at most agent.lanes of them."""
+        from .request import segments_of
+        if request.get("events_per_job"):
+            return max(1, min(segments_of(request["n_events"], request["events_per_job"]),
+                              request["n_events"]))
         hours = request["n_events"] * rates["simulate"].seconds / 3600.0
         wanted = int(math.ceil(hours / self.settings.segment_hours)) if hours > 0 else 1
         return max(1, min(wanted, self.settings.lanes, request["n_events"]))
+
+    def recommended_events_per_job(self, rates):
+        """The events of a simulation of about agent.segment_hours."""
+        seconds = self.settings.segment_hours * 3600.0
+        return max(int(seconds // max(rates["simulate"].seconds, 1e-6)), 1)
 
     def job_seconds(self, kind, rates, events, which="seconds"):
         rate = rates[kind]

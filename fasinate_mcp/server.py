@@ -45,10 +45,17 @@ Most runs take hours, so nothing blocks. The workflow:
      n_events, and caps.max_events_that_fit is the most that fits now.
   3. submit_gun(...) with the same options: a run_id at once. An identical
      request (same seed) is the same run, and finds what it made before.
-  4. get_status(run_id), no sooner than next_check_after: don't poll.
+  4. get_status(run_id), no sooner than next_check_after: don't poll. It
+     gives the CPU hours spent, slurm's guess of when queued jobs start, and
+     for a failed job why (failures: time_limit, memory, crashed, ...) with
+     the end of its logs.
   5. get_particles(run_id) when done: the path of particles.npz in /work, its
      schema and a summary; np.load(path, allow_pickle=False).
-list_runs() finds runs of earlier sessions; cancel_run(run_id) stops one.
+A failed or cancelled run resumes with retry_run(run_id): only what is
+missing runs again. list_runs() finds runs of earlier sessions and the CPU
+hours spent; cancel_run(run_id) stops one; delete_run(run_id) deletes a run's
+files on the cluster when nothing needs it any more. The estimate says
+whether a request is inside what the simulator is valid for (validity).
 The agent's jobs together may not exceed the caps (CPU hours and jobs queued,
 by the estimate); a request that would is refused, with the headroom left.
 """
@@ -88,12 +95,17 @@ Seed = Annotated[int, Field(ge=0, le=999998, description="the gun's seed (ddsim'
                                                          "1); the same request and seed is the "
                                                          "same run")]
 Simulator = Annotated[str, Field(description="geant4, or a model from list_simulators()")]
+EventsPerJob = Annotated[Optional[int], Field(
+    ge=1, description="events in each simulation job; by default a job is sized to the "
+                      "segment hours (time_estimate_gun's recommended_events_per_job). "
+                      "Smaller jobs fail less and resume finer, more of them queue longer. "
+                      "Part of the request: a different value is a different run")]
 RunId = Annotated[str, Field(description="the run_id submit_gun gave")]
 
 GUN_OPTIONS = """
 The options are those of ILD_Particle_Gun.py: pid; energy or energy_range
 (GeV); theta or theta_range, phi or phi_range (degrees, global ILD frame);
-distribution; gun_from_ip; n_events; seed; simulator."""
+distribution; gun_from_ip; n_events; seed; simulator. events_per_job sizes the jobs."""
 
 
 def _call(method, **kwargs):
@@ -135,7 +147,8 @@ def build(service):
                           theta_range: ThetaRange = None, phi: Phi = None,
                           phi_range: PhiRange = None, distribution: Distribution = "spherical",
                           gun_from_ip: FromIp = True, seed: Seed = 0,
-                          simulator: Simulator = "geant4") -> dict[str, Any]:
+                          simulator: Simulator = "geant4",
+                          events_per_job: EventsPerJob = None) -> dict[str, Any]:
         """What submit_gun with exactly these options would cost, spending
         nothing: the plan (segments, jobs, what is made already), cpu_hours
         (total, low, high), wall_hours (compute through the agent's lanes,
@@ -145,6 +158,11 @@ def build(service):
         given; Geant4 costs the rest), and caps (what is queued, whether it fits
         now, max_events_that_fit). per_event_s and fixed_per_job_s scale with
         n_events: CPU seconds ~ jobs x fixed + n_events x per event, per stage.
+        validity says whether the request is inside what the simulator is
+        valid for (a model's training ranges and trigger); outside lists what
+        isn't, and if_outside what submit_gun does then (flag: runs, noted;
+        refuse: refused). recommended_events_per_job and longest_job_hours
+        size the jobs.
         As a guide, a 100 GeV photon takes Geant4 seconds and a model a tenth of
         a second, and reconstruction a fraction of a second, per event. With
         confidence unknown (e.g. hadrons, never timed), submit a calibration run
@@ -153,7 +171,7 @@ def build(service):
         return _call(service.time_estimate_gun, pid=pid, n_events=n_events, energy=energy,
                      energy_range=energy_range, theta=theta, theta_range=theta_range, phi=phi,
                      phi_range=phi_range, distribution=distribution, gun_from_ip=gun_from_ip,
-                     seed=seed, simulator=simulator)
+                     seed=seed, simulator=simulator, events_per_job=events_per_job)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                              idempotent_hint=True, open_world_hint=False))
@@ -161,7 +179,8 @@ def build(service):
                    energy_range: EnergyRange = None, theta: Theta = None,
                    theta_range: ThetaRange = None, phi: Phi = None, phi_range: PhiRange = None,
                    distribution: Distribution = "spherical", gun_from_ip: FromIp = True,
-                   seed: Seed = 0, simulator: Simulator = "geant4") -> dict[str, Any]:
+                   seed: Seed = 0, simulator: Simulator = "geant4",
+                   events_per_job: EventsPerJob = None) -> dict[str, Any]:
         """Generate, simulate and reconstruct a particle gun as slurm jobs, and
         extract the reconstructed particles. Returns at once: run_id, the
         estimate (as time_estimate_gun), and state (submitting, in the
@@ -172,15 +191,21 @@ def build(service):
         return _call(service.submit_gun, pid=pid, n_events=n_events, energy=energy,
                      energy_range=energy_range, theta=theta, theta_range=theta_range, phi=phi,
                      phi_range=phi_range, distribution=distribution, gun_from_ip=gun_from_ip,
-                     seed=seed, simulator=simulator)
+                     seed=seed, simulator=simulator, events_per_job=events_per_job)
 
     @server.tool(annotations=reading)
     def get_status(run_id: RunId) -> dict[str, Any]:
         """A run's state (submitting, queued, running, done, failed, cancelled,
-        refused), each stage's tasks (done, running, pending, failed,
-        cancelled, to_submit), the CPU hours left by the estimate, the end of
-        a failed job's log, and next_check_after: when to look again. Check
-        then, not sooner: nothing changes between jobs."""
+        refused); each stage's tasks (done, running, pending, failed, not_run,
+        to_submit); cpu_hours (spent, running, remaining by the estimate);
+        queue (slurm's expected start of the first pending job, unreliable,
+        and the jobs ahead of it); failures, each with its cause (time_limit,
+        memory, node_failure, preempted, cancelled, crashed, no_output,
+        killed; not_run: never started because a job before it failed),
+        slurm's state, exit code, time used and limit, peak memory, and the
+        end of its logs; resume, when retry_run would carry on; and
+        next_check_after: when to look again. Check then, not sooner:
+        nothing changes between jobs."""
         return _call(service.get_status, run_id=run_id)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
@@ -207,8 +232,9 @@ def build(service):
                   scope: Annotated[Literal["project", "all"], Field(
                       description="project: the runs asked for from this /work; all: every "
                                   "run of the agent's")] = "project") -> dict[str, Any]:
-        """The agent's runs, with their requests and states, to pick up runs
-        from earlier sessions."""
+        """The agent's runs, with their requests, states and CPU hours, to
+        pick up runs from earlier sessions; and the CPU hours spent in total
+        and by this server since it started (this_session_cpu_hours)."""
         return _call(service.list_runs, state=state, scope=scope)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
@@ -218,6 +244,30 @@ def build(service):
         jobs). What it made so far stays; submit_gun with the same request
         carries on from there."""
         return _call(service.cancel_run, run_id=run_id)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                             idempotent_hint=True, open_world_hint=False))
+    def retry_run(run_id: RunId) -> dict[str, Any]:
+        """Resume a failed or cancelled run: submits its request again, so only
+        what is missing runs (the stages done stay done), within the caps.
+        Returns as submit_gun. Look at get_status's failures first: a job
+        that hit its time limit or ran out of memory fails again the same
+        way; submit with a smaller events_per_job instead (a new run). Jobs
+        still queued aren't submitted twice. Refused if the software changed
+        since, so the same request is no longer the same run."""
+        return _call(service.retry_run, run_id=run_id)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                             idempotent_hint=True, open_world_hint=False))
+    def delete_run(run_id: RunId) -> dict[str, Any]:
+        """Delete a run's files on the cluster (simulated and reconstructed
+        events, logs) to free the agent's disk, when nothing will need it
+        again: the same request later runs it all again. Only runs asked for
+        from this /work; if other projects asked for it too, it's only
+        forgotten here. Refused while it has jobs queued or running
+        (cancel_run first). The copy in /work is untouched: delete that
+        yourself."""
+        return _call(service.delete_run, run_id=run_id)
 
     return server
 

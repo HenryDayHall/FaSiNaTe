@@ -26,14 +26,16 @@ opencode-c's box has no network and nothing of the host but the project folder, 
 | Tool | What it does |
 |---|---|
 | `list_simulators()` | Geant4 and each model: what it was trained on (`fixed_at_training`), its `context` training ranges, its trigger (what DDML gives it; Geant4 simulates the rest), the energies the timing table timed it at; the gun's limits and the caps |
-| `time_estimate_gun(<gun>)` | what `submit_gun` with the same options would cost, spending nothing (see below) |
+| `time_estimate_gun(<gun>)` | what `submit_gun` with the same options would cost, spending nothing, and whether the request is inside what the simulator is valid for (see below) |
 | `submit_gun(<gun>)` | a `run_id` at once, and the estimate; the submission goes on in the background. Refused, with why and the headroom, if it would take the agent over the caps |
-| `get_status(run_id)` | the run's state (submitting, queued, running, done, failed, cancelled, refused), each stage's tasks, the CPU hours left, the end of a failed job's log, and `next_check_after` |
+| `get_status(run_id)` | the run's state (submitting, queued, running, done, failed, cancelled, refused), each stage's tasks (done, running, pending, failed, not_run, to_submit), the CPU hours spent, running and left, where its pending jobs are in the queue, each failed job's cause and the ends of its logs, what `retry_run` would run again, and `next_check_after` |
 | `get_particles(run_id, limit, offset)` | once done: copies the particles to `/work/fasinate/<run_id>/particles.npz` (with `request.json`) and returns that path, the schema, a summary, and with `limit` some events as rows |
-| `list_runs(state, scope)` | the agent's runs, of this project or all, to pick up runs from earlier sessions |
+| `list_runs(state, scope)` | the agent's runs, of this project or all, to pick up runs from earlier sessions, each with its CPU hours; and the CPU hours of them all, and of this server's jobs |
 | `cancel_run(run_id)` | `scancel` of that run's own queued and running jobs |
+| `retry_run(run_id)` | `submit_gun` of the run's own request: what is made stays, only what is missing runs again |
+| `delete_run(run_id)` | deletes the run's folder in the agent's data folder, once none of its jobs is queued (never anything in the project) |
 
-The gun's options are those of `ILD_Particle_Gun.py`: `pid`; `energy` or `energy_range` (GeV); `theta` or `theta_range`, `phi` or `phi_range` (degrees, global ILD frame); `distribution` (spherical, angular, surface); `gun_from_ip`; `n_events`; `seed`; `simulator` (`geant4` or a model of `models/`). With `gun_from_ip` (the default) the particle flies from the IP and starts where that line crosses the plane of the top ECAL barrel stave's front face, so both angles are strictly between 0 and 180 degrees. The particles a gun may fire and its highest energy are in the configuration (`agent.allowed_pdg`, `agent.max_energy_gev`).
+The gun's options are those of `ILD_Particle_Gun.py`: `pid`; `energy` or `energy_range` (GeV); `theta` or `theta_range`, `phi` or `phi_range` (degrees, global ILD frame); `distribution` (spherical, angular, surface); `gun_from_ip`; `n_events`; `seed`; `simulator` (`geant4` or a model of `models/`); and, the tool's own, `events_per_job`, which sizes the jobs (see below). With `gun_from_ip` (the default) the particle flies from the IP and starts where that line crosses the plane of the top ECAL barrel stave's front face, so both angles are strictly between 0 and 180 degrees. The particles a gun may fire and its highest energy are in the configuration (`agent.allowed_pdg`, `agent.max_energy_gev`).
 
 No tool waits for slurm: each answers in well under opencode's request timeout. The tools' descriptions, which the agent reads from `tools/list`, give the units, ranges, typical costs, the caps and the workflow (estimate → submit → check at `next_check_after` → particles); the skill [`fasinate_mcp/skill/fasinate`](../fasinate_mcp/skill/fasinate/SKILL.md), which the hook gives opencode, has the longer guidance, on reading the `.npz` in particular.
 
@@ -43,9 +45,32 @@ A run is a request, named by its `run_id`: a hash of the request, normalised (th
 
 Each run has its own configuration, `config.yaml` in its folder, after the others in `$FASINATE_CONFIG`: a data folder of its own (`paths.data_dir`), its gun as the scenario `agent_gun` (in `configs/default.yaml`, disabled there), every other scenario disabled, its particles extracted (`extract.scenarios`), and nothing fetched. The request reaches the pipeline only as typed values in that file, never in a shell command. The run is then planned as any run is, with the stages `generate`, `geant4` or `models`, `reconstruct` and `extract`, and the one simulator asked for (Geant4 alone leaves out its second sample, `geant4_2`). ddsim's seed is the gun's plus 1, so a run is reproducible.
 
-A large request is split into segments (`input.segments`), so that each simulation takes about `agent.segment_hours`, in at most `agent.lanes` of them. A run keeps the segments it was first planned with, so that its files keep their names.
+A large request is split into segments (`input.segments`), so that each simulation takes about `agent.segment_hours`, in at most `agent.lanes` of them; the estimate gives that size as `recommended_events_per_job`, and the longest job's hours. A request may size its jobs itself, with `events_per_job`: the events are split into as few segments as keep each at most that many (12 events at most 5 a job are 3 segments of 4), up to `agent.max_queued_jobs` / 4 segments, of 4 jobs each. Smaller jobs fit their time limits more surely and lose less when one fails, and more of them queue longer and pay the fixed time more often. `events_per_job` is part of the request, and so of the run, only when it is given, so that the requests without it keep their runs. A run keeps the segments it was first planned with, so that its files keep their names.
 
 Submitting happens in the background, as the slurm executor does it, in a submission folder of the run's own: the plan and what is done worked out in the environment the jobs run in (`ddml-bench tasks`, through `scripts/run_in_environment.sh`, which builds DDML first if it must, and checks that the environment can run the jobs), then the job script, then, under a lock, the caps checked again and a job per task to do.
+
+### When a job fails
+
+`get_status` says of each job of a run that ended without its task done why it did (`failures`, the first 5; `error` sums up the first), from what `sacct` has of it (its state, exit code and signal, who cancelled it, its time used and time limit, its node, and its peak memory over its steps) and from its slurm log (the lines `job.sh` writes as it starts and finishes):
+
+| `cause` | When |
+|---|---|
+| `time_limit` | slurm's `TIMEOUT` (or `DEADLINE`): the job's estimate times the margin was too short; smaller jobs (`events_per_job`) get done within theirs |
+| `memory` | `OUT_OF_MEMORY` |
+| `node_failure`, `preempted` | `NODE_FAIL` or `BOOT_FAIL`, `PREEMPTED`: nothing to do with the request; `retry_run` |
+| `cancelled` | `CANCELLED` after it started |
+| `crashed` | `FAILED`, or a log that says the job finished with a status other than 0 |
+| `no_output` | it finished well, without its output |
+| `killed` | without `sacct`: the log says it started and not that it finished |
+| `not_run` | it never started: a job it needed failed (`--kill-on-invalid-dep=yes` cancels it), or it was cancelled while it waited. Counted in each stage's `not_run`, not as a failure |
+
+Each failure (but `not_run`) has the end of the job's slurm log and of its task's own log (ddsim's or Marlin's), with terminal control sequences taken out and at most 2500 characters each. What `sacct` says of a finished job is kept in `jobs.jsonl` (`final`), so it is asked once. A run that isn't done, has nothing queued and wasn't refused has `resume`: how many tasks of each stage `retry_run` would submit. `retry_run` submits the run's own request again, within the caps as any submission is, so what is made stays; it is refused if the software changed since, as the same request is then another run.
+
+### Spend and the queue
+
+`get_status` and `list_runs` give `cpu_hours`: `spent` by the finished jobs (`sacct`'s `ElapsedRaw`, as each job is one single-threaded process; where `sacct` has nothing, from the job's log, and `unaccounted_jobs` counts those neither says), `running` so far, and `remaining` by the estimates of those still queued. `list_runs` adds those of all the runs it lists, and `this_session_cpu_hours`, those of the jobs this server submitted since it started.
+
+For a run with jobs pending, `queue` has slurm's guess of when the first starts (`squeue --start`, `expected_start_in_s` and `expected_start`) and how many pending jobs of its partition slurm ranks above it (`squeue -t PENDING -o %Q`): `reliable` is always false, as both change with what else is submitted. `next_check_after` is then the expected start plus the shortest pending job's estimate.
 
 ### The extract stage
 
@@ -77,6 +102,8 @@ The truth is each event's first MC particle of generator status 1, as the observ
 
 `confidence` is the least sure of simulation's and reconstruction's: `measured` (a photon at an energy timed, in the timed directions), `calibrated` (see below), `interpolated` (between the energies timed), `extrapolated` (outside them, or other directions), or `unknown` (a particle never timed, costed as a photon of the same energy; or no timing table). The band (`low`, `high`) widens with it, to a factor of 4 either way for `unknown`. Every finished job's time is recorded against its estimate (`actuals.jsonl`, from the start and end its slurm log has), and where jobs of the same stage, simulator and particle ran near the request's energy, their median time per event is taken instead (`calibrated`). So for a request marked `unknown`, a calibration run of a few events of it makes the next estimates of it good ones.
 
+The estimate also says whether the request is inside what the simulator is valid for (`validity`; `list_simulators` gives each simulator's box): for a model, the particle it was trained on (`fixed_at_training.particle`), its `context` training ranges of energy and direction, and its trigger. In a global frame, the request's theta and phi ranges are checked against the model's; in a local one (theta the angle to the normal of the calorimeter face), the angles between the gun's directions and +y, the normal of the top barrel stave the gun fires at. `outside` lists each quantity the request reaches beyond (`asked`, `valid`), and `notes` says it in words. Geant4 is valid wherever the gun may fire. With `agent.outside_validity: flag` (the default), such a request is submitted all the same; with `refuse`, `submit_gun` refuses it. A particle the model wasn't trained on isn't wrong as such: DDML doesn't give it to the model, and Geant4 simulates it.
+
 The wall-clock time is the queue (`sbatch --test-only` for the first job, kept for 10 minutes and marked unreliable) plus the time to work through the lanes: each segment's chain (generation → simulation → reconstruction → extraction) in one lane, the least loaded by the estimates of the agent's jobs already in it. `per_event_s` and `fixed_per_job_s` let the agent scale `n_events` without asking again, and `caps.max_events_that_fit` is the most events of the same request within both caps now.
 
 ## Running as you
@@ -99,7 +126,7 @@ There is no watchdog (`scrontab` isn't allowed), and nothing needs one: a job ca
 ### Where the files are
 
 - **The agent's data folder**, `agent.data_dir` (by default `<paths.data_dir>_agent`, beside the benchmark's data folder, not in it, and seen by the compute nodes): `runs/<run_id>/` (`request.json`, `config.yaml`, `state.json`, `submit.log`, `particles.npz`, and `data/`, the run's data folder with its submissions in `data/slurm/`), `jobs.jsonl` (every job the agent submitted, with its estimate), `actuals.jsonl`, `logs/` (the server's) and the lock. The box can't see any of it, and the server refuses a data folder inside the project.
-- **`/work/fasinate/<run_id>/`** in the box, which is `fasinate/<run_id>/` of the project on the host: each finished run's `particles.npz` and `request.json`, copied there by `get_particles`. The agent can do what it likes with the copies; deleting one only means the next `get_particles` copies it again. As the box can write anywhere in the project and the server writes there as you, nothing below the project folder is trusted ([`fasinate_mcp/results.py`](../fasinate_mcp/results.py)): each folder on the way is opened without following a symlink, relative to the one above it, and each file is written to a new name of its own and renamed over the old one, so a symlink the agent leaves there is replaced, not written through, and a symlinked folder is refused.
+- **`/work/fasinate/<run_id>/`** in the box, which is `fasinate/<run_id>/` of the project on the host: each finished run's `particles.npz` and `request.json`, copied there by `get_particles`. The agent can do what it likes with the copies; deleting one only means the next `get_particles` copies it again. `delete_run` deletes a run's folder in the agent's data folder (after checking that it is a folder there, not a symlink), once none of its jobs is queued and nothing is submitting it, and only for a run asked for from this project; if other projects asked for it too, it only takes this one off its list. It never deletes anything in the project, the copies included: those are the agent's to delete from the box. The run's jobs stay in `jobs.jsonl`, so the CPU hours they took still count. As the box can write anywhere in the project and the server writes there as you, nothing below the project folder is trusted ([`fasinate_mcp/results.py`](../fasinate_mcp/results.py)): each folder on the way is opened without following a symlink, relative to the one above it, and each file is written to a new name of its own and renamed over the old one, so a symlink the agent leaves there is replaced, not written through, and a symlinked folder is refused.
 
 ## Running it
 
@@ -124,7 +151,7 @@ Any MCP client can use the server without opencode-c: it serves MCP's streamable
 
 ## The tests
 
-[`tests/test_agent.py`](../tests/test_agent.py) runs the service on the fakes of the other tests, slurm's included (`sbatch`, with `singleton` and `--test-only`, `squeue` with the fields the server reads, and `scancel`): requests and their run_ids, estimates from a timing table, a run from submission to particles, segments in lanes, the caps, cancelling, and the extract stage in the pipeline; and, where the `mcp` package is installed, the server over a unix socket.
+[`tests/test_agent.py`](../tests/test_agent.py) runs the service on the fakes of the other tests, slurm's included (`sbatch`, with `singleton` and `--test-only`; `squeue` with the fields, `--start` and filters the server uses, and other users' jobs from `others.json`; `scancel`; and `sacct`, which says what the fake jobs ended as, or what `sacct.json` makes it say): requests and their run_ids, estimates from a timing table, a run from submission to particles, segments in lanes, `events_per_job`, the caps, the queue, cancelling, failures and their causes, spend, resuming, validity, deleting, and the extract stage in the pipeline; and, where the `mcp` package is installed, the server over a unix socket.
 
 ## Open questions
 

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""A stand-in for slurm's sacct, for the tests: what the fake sbatch's jobs
+ended as, as sacct -n -P -j IDS -o FIELDS lists them (a line for the job and
+one for its batch step, fields separated by |).
+
+The fields it knows are JobID, State, ExitCode (code:signal), ElapsedRaw
+(seconds), TimelimitRaw (minutes, from --time), MaxRSS (of the batch step)
+and NodeList. A job scancel cancelled is "CANCELLED by <uid>"; one cancelled
+because a job it waited for failed is "CANCELLED", having never started.
+
+$FAKE_SLURM_DIR/sacct.json, if there, changes what it says of jobs: an
+object from a job's ID, or the stage its comment ends in (":<stage>"), to
+the fields to give instead, e.g. {"geant4": {"State": "TIMEOUT"}}. With
+$FAKE_SLURM_DIR/no_sacct there, it fails as sacct does without accounting.
+"""
+
+import json
+import os
+import sys
+
+DIR = os.environ["FAKE_SLURM_DIR"]
+FIELDS = ("JobID", "State", "ExitCode", "ElapsedRaw", "TimelimitRaw", "MaxRSS", "NodeList")
+
+
+def option(job, name):
+    for arg in job["options"]:
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1:]
+    return ""
+
+
+def minutes(text):
+    """--time's [days-]hours:minutes:seconds, or minutes, in whole minutes."""
+    if not text:
+        return ""
+    days, _, rest = text.rpartition("-")
+    parts = [int(part) for part in rest.split(":")]
+    if len(parts) == 1:
+        return str(int(days or 0) * 1440 + parts[0])
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    hours, mins, secs = parts
+    return str(int(days or 0) * 1440 + hours * 60 + mins + (1 if secs else 0))
+
+
+def main(args):
+    if os.path.exists(os.path.join(DIR, "no_sacct")):
+        print("sacct: error: Slurm accounting storage is disabled", file=sys.stderr)
+        return 1
+    if "-j" not in args or "-o" not in args or "-P" not in args:
+        print("sacct (fake): only -n -P -j IDS -o FIELDS", file=sys.stderr)
+        return 1
+    ids = args[args.index("-j") + 1].split(",")
+    fields = args[args.index("-o") + 1].split(",")
+    if any(field not in FIELDS for field in fields):
+        print("sacct (fake): only the fields %s" % ",".join(FIELDS), file=sys.stderr)
+        return 1
+    jobs = {}
+    path = os.path.join(DIR, "jobs.json")
+    if os.path.exists(path):
+        with open(path) as stream:
+            jobs = json.load(stream)["jobs"]
+    changes = {}
+    path = os.path.join(DIR, "sacct.json")
+    if os.path.exists(path):
+        with open(path) as stream:
+            changes = json.load(stream)
+    for job_id in ids:
+        job = jobs.get(job_id)
+        if job is None:
+            continue
+        state = job["state"]
+        started = state in ("COMPLETED", "FAILED") or job.get("ran", False)
+        exit_status = job.get("exit", 0)
+        if state == "CANCELLED" and job.get("cancelled_by") is not None:
+            state = "CANCELLED by %d" % job["cancelled_by"]
+        values = {"JobID": job_id, "State": state,
+                  "ExitCode": ("0:%d" % -exit_status if exit_status < 0
+                               else "%d:0" % exit_status),
+                  "ElapsedRaw": str(int(job.get("elapsed", 0))) if started else "0",
+                  "TimelimitRaw": minutes(option(job, "--time")),
+                  "MaxRSS": "",
+                  "NodeList": "fake01" if started else "None assigned"}
+        stage = option(job, "--comment").rpartition(":")[2]
+        values.update(changes.get(stage, {}))
+        values.update(changes.get(job_id, {}))
+        print("|".join(values[field] for field in fields))
+        if started:
+            step = dict(values, JobID=job_id + ".batch",
+                        State=values["State"].split()[0],
+                        MaxRSS=values.get("MaxRSS") or "204800K", TimelimitRaw="")
+            print("|".join(step[field] for field in fields))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

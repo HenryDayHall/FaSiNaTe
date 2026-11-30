@@ -92,6 +92,10 @@ class Settings(object):
         self.max_data_gb = _number(agent, "max_data_gb", low=0)
         self.min_free_gb = _number(agent, "min_free_gb", low=0)
         self.ttl_days = _number(agent, "results_ttl_days", low=0)
+        self.outside_validity = agent.get("outside_validity", "flag")
+        if self.outside_validity not in ("flag", "refuse"):
+            raise SettingsError("agent.outside_validity should be flag or refuse, not %r"
+                                % (self.outside_validity,))
         allowed = agent.get("allowed_pdg") or []
         if not isinstance(allowed, list) or not all(
                 isinstance(p, int) and not isinstance(p, bool) for p in allowed):

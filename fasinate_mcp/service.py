@@ -1,4 +1,4 @@
-"""The agent tool's seven tools, as plain functions of plain values, which
+"""The agent tool's tools, as plain functions of plain values, which
 the MCP server (server.py) exposes and the tests call directly.
 
 Every tool answers well inside an MCP client's request timeout: submitting
@@ -63,6 +63,7 @@ class Service(object):
             "caps": {"cpu_hours": settings.max_cpu_hours,
                      "queued_jobs": settings.max_queued_jobs,
                      "jobs_running_at_once": settings.lanes},
+            "outside_validity": settings.outside_validity,
             "timing_table": timing.path if timing.exists else None,
             "notes": [] if timing.exists else [
                 "there's no timing table (%s), so the estimates are guesses until the "
@@ -92,6 +93,14 @@ class Service(object):
     @_tool
     def cancel_run(self, run_id):
         return self.runs.cancel(run_id)
+
+    @_tool
+    def retry_run(self, run_id):
+        return self.runs.retry(run_id)
+
+    @_tool
+    def delete_run(self, run_id):
+        return self.runs.delete(run_id)
 
 
 def results_dir_default():

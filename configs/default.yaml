@@ -735,13 +735,18 @@ agent:
   min_time_minutes: 15
   # A request is split into segments (input.segments), each simulated in a job
   # of its own, so that each simulation takes about this many CPU hours, in at
-  # most `lanes` segments
+  # most `lanes` segments; unless it sets events_per_job, which may make up to
+  # max_queued_jobs / 4 segments (of 4 jobs each)
   segment_hours: 1.0
   # A hard limit on the events of a request; null leaves it to the caps
   max_events: null
   # The particles a request may fire (PDG codes), and their highest energy (GeV)
   allowed_pdg: [22, 11, -11, 13, -13, 211, -211, 321, -321, 130, 2112, 2212]
   max_energy_gev: 250
+  # A request to a model outside the box it is valid in (its description's
+  # particle and training ranges of energy and direction): flag it in the
+  # estimate (validity), or refuse to submit it
+  outside_validity: flag
   # The agent's data folder may hold this many GB, and its file system must
   # keep min_free_gb free, for a request to be submitted
   max_data_gb: 200

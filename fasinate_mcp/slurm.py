@@ -80,6 +80,111 @@ def submit(command):
     return job
 
 
+# What sacct says of a finished job (ElapsedRaw in seconds, TimelimitRaw in
+# minutes, MaxRSS of each step)
+SACCT_FIELDS = ("JobID", "State", "ExitCode", "ElapsedRaw", "TimelimitRaw", "MaxRSS",
+                "NodeList")
+# The states sacct ends a job in
+FINISHED_STATES = ("COMPLETED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL",
+                   "PREEMPTED", "CANCELLED", "BOOT_FAIL", "DEADLINE")
+_SIZE = re.compile(r"^(\d+(?:\.\d+)?)([KMGTP]?)$")
+
+
+def _megabytes(text):
+    found = _SIZE.match(text.strip())
+    if not found:
+        return None
+    power = " KMGTP".index(found.group(2) or " ") - 2
+    return round(float(found.group(1)) * 1024.0 ** power, 1)
+
+
+def accounting(jobs):
+    """{job: {state, cancelled_by, exit_code, signal, elapsed_s, time_limit_s,
+    max_rss_mb, node}} that sacct has of the jobs (IDs), for those it has; None
+    if sacct can't say at all (not there, or no accounting)."""
+    ids = sorted({str(j) for j in jobs if str(j).isdigit()}, key=lambda j: (len(j), j))
+    found = {}
+    for start in range(0, len(ids), 200):
+        chunk = ids[start:start + 200]
+        try:
+            result = _run(["sacct", "-n", "-P", "-j", ",".join(chunk), "-o",
+                           ",".join(SACCT_FIELDS)])
+        except SlurmError:
+            return found or None
+        if result.returncode != 0:
+            return found or None
+        for line in result.stdout.splitlines():
+            fields = line.split("|")
+            if len(fields) < len(SACCT_FIELDS):
+                continue
+            job, state, exit_code, elapsed, limit, rss, nodes = fields[:len(SACCT_FIELDS)]
+            base, _, step = job.partition(".")
+            if base not in chunk:
+                continue
+            entry = found.setdefault(base, {})
+            if not step:
+                words = state.split()
+                code, _, signal = exit_code.partition(":")
+                entry.update(
+                    state=words[0] if words else "",
+                    cancelled_by=words[2] if len(words) > 2 and words[1] == "by" else None,
+                    exit_code=int(code) if code.isdigit() else None,
+                    signal=int(signal) if signal.isdigit() else None,
+                    elapsed_s=int(elapsed) if elapsed.isdigit() else None,
+                    time_limit_s=int(limit) * 60 if limit.isdigit() else None,
+                    node=nodes if nodes and nodes not in ("None assigned", "(null)") else None)
+            size = _megabytes(rss) if rss else None
+            if size is not None:
+                entry["max_rss_mb"] = max(entry.get("max_rss_mb") or 0.0, size)
+    return found
+
+
+def expected_starts(jobs):
+    """{job: seconds from now} until slurm expects the pending jobs to start
+    (squeue --start), of those it has an estimate for (none for a job that
+    waits for another)."""
+    ids = [str(j) for j in jobs if str(j).isdigit()]
+    if not ids:
+        return {}
+    try:
+        result = _run(["squeue", "-h", "--start", "-j", ",".join(ids), "-o", "%i|%S"])
+    except SlurmError:
+        return {}
+    found = {}
+    now = datetime.datetime.now()
+    for line in result.stdout.splitlines() if result.returncode == 0 else []:
+        job, _, text = line.strip().partition("|")
+        try:
+            start = datetime.datetime.strptime(text.strip(), "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+        found[job] = max((start - now).total_seconds(), 0.0)
+    return found
+
+
+def jobs_ahead(job, partition):
+    """How many jobs pending in the partition slurm ranks above the job (by
+    priority), or None if squeue doesn't say."""
+    command = ["squeue", "-h", "-t", "PENDING", "-o", "%i|%Q"]
+    if partition:
+        command[2:2] = ["-p", partition]
+    try:
+        result = _run(command)
+    except SlurmError:
+        return None
+    if result.returncode != 0:
+        return None
+    priorities = {}
+    for line in result.stdout.splitlines():
+        name, _, priority = line.strip().partition("|")
+        if priority.isdigit():
+            priorities[name] = int(priority)
+    if job not in priorities:
+        return None
+    return sum(1 for other, value in priorities.items()
+               if other != job and value > priorities[job])
+
+
 def cancel(jobs):
     if not jobs:
         return

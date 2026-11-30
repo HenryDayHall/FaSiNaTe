@@ -9,7 +9,7 @@ folder of --chdir with its output in --output, unless a job it depends on
 --kill-on-invalid-dep=yes, it is cancelled. With FAKE_SLURM_MODE=queue it
 leaves the job pending, for `sbatch --drain` (the tests' own option) to run
 the pending jobs later, in order. squeue lists the jobs still pending, and
-scancel cancels them.
+scancel cancels them, and sacct says what they ended as.
 
 A dependency may also be singleton (--dependency=singleton,afterok:...), as
 the agent tool's jobs have: the jobs run one at a time, in order, anyway.
@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 STATE = os.path.join(os.environ["FAKE_SLURM_DIR"], "jobs.json")
 
@@ -52,11 +53,14 @@ def run(job, jobs):
         return False
     env = dict(os.environ, SLURM_JOB_ID=job["id"])
     env.pop("FAKE_SLURM_MODE", None)
+    started = time.time()
     with open(job["output"], "w") as stream:
         status = subprocess.call([job["script"]] + job["args"], cwd=job["chdir"], stdout=stream,
                                  stderr=subprocess.STDOUT, env=env, stdin=subprocess.DEVNULL)
     job["state"] = "COMPLETED" if status == 0 else "FAILED"
     job["exit"] = status
+    # (What sacct says it took, in whole seconds, at least one)
+    job["elapsed"] = max(int(round(time.time() - started)), 1)
     return True
 
 

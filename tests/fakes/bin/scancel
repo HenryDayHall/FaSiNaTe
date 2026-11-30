@@ -20,6 +20,7 @@ with open(STATE) as stream:
 for job in ids:
     if job in state["jobs"] and state["jobs"][job]["state"] == "PENDING":
         state["jobs"][job]["state"] = "CANCELLED"
+        state["jobs"][job]["cancelled_by"] = os.getuid()
 with open(STATE + ".new", "w") as stream:
     json.dump(state, stream, indent=1)
 os.replace(STATE + ".new", STATE)

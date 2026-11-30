@@ -4,7 +4,10 @@ run_id, and written out as the run's configuration.
 The options are those of ILD_Particle_Gun.py: pid; energy or energy_range
 (GeV); theta or theta_range, phi or phi_range (degrees, in the global ILD
 frame); distribution (spherical, angular or surface); gun_from_ip; n_events;
-seed; and simulator, geant4 or a model of models/. They reach the pipeline
+seed; and simulator, geant4 or a model of models/; and, of the pipeline,
+events_per_job, the most events a job of the request may have (by default the
+server splits the events so that each simulation takes about
+agent.segment_hours, in at most agent.lanes jobs a stage). They reach the pipeline
 only as typed values in the run's configuration (YAML), never in a shell
 command.
 
@@ -22,7 +25,9 @@ DEFAULTS = {"theta": 90.0, "phi": 90.0, "distribution": "spherical", "gun_from_i
             "seed": 0}
 DISTRIBUTIONS = ("spherical", "angular", "surface")
 FIELDS = ("pid", "energy", "energy_range", "theta", "theta_range", "phi", "phi_range",
-          "distribution", "gun_from_ip", "n_events", "seed", "simulator")
+          "distribution", "gun_from_ip", "n_events", "seed", "simulator", "events_per_job")
+# The jobs of each segment of a request (generate, simulate, reconstruct, extract)
+JOBS_PER_SEGMENT = 4
 # Masses (GeV) of the particles the gun may fire, to check the energies
 # against: the gun needs energies above them
 MASSES = {22: 0.0, 11: 0.000511, 13: 0.10566, 211: 0.13957, 321: 0.49368, 130: 0.49761,
@@ -148,7 +153,29 @@ def normalise(raw, settings, simulators):
         raise RequestError("n_events is needed (time_estimate_gun says what a number costs)")
     found["n_events"] = _whole(raw, "n_events", 1, settings.max_events or 10 ** 7)
     found["seed"] = _whole(raw, "seed", 0, MAX_SEED) if "seed" in raw else DEFAULTS["seed"]
+    if "events_per_job" in raw:
+        # (Part of the run, as the jobs' files are named after their segments)
+        per_job = _whole(raw, "events_per_job", 1, 10 ** 7)
+        most = max_segments(settings)
+        if segments_of(found["n_events"], per_job) > most:
+            raise RequestError(
+                "events_per_job of %d splits %d events into %d jobs a stage, and the queue "
+                "takes %d jobs of the agent's (%d a segment), so at most %d segments: give "
+                "events_per_job of at least %d" % (
+                    per_job, found["n_events"], segments_of(found["n_events"], per_job),
+                    settings.max_queued_jobs, JOBS_PER_SEGMENT, most,
+                    -(-found["n_events"] // most)))
+        found["events_per_job"] = per_job
     return dict((key, found[key]) for key in FIELDS if key in found)
+
+
+def segments_of(n_events, per_job):
+    return -(-n_events // per_job)
+
+
+def max_segments(settings):
+    """The most segments a request may have: as many as the queue's cap takes."""
+    return max(settings.max_queued_jobs // JOBS_PER_SEGMENT, 1)
 
 
 def energy_bounds(request):

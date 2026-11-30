@@ -87,6 +87,26 @@ SCHEMA = [
      "DDML commit, the model's sha256 sums, the trigger's coverage, the schema version"),
 ]
 MAX_ROWS = 50
+# The failures get_status describes, at most
+MAX_FAILURES = 5
+# Why a job ended without its task done, by what slurm and its log say
+CAUSES = {
+    "time_limit": "killed at its time limit, which is its estimate times the margin: smaller "
+                  "jobs (events_per_job) get done within theirs",
+    "memory": "killed for using more memory than slurm gave it",
+    "node_failure": "its node failed, which has nothing to do with the request: retry_run",
+    "preempted": "slurm preempted it, which has nothing to do with the request: retry_run",
+    "cancelled": "cancelled while it ran",
+    "crashed": "its program failed: the tails of its logs say why",
+    "no_output": "it finished, but without its output",
+    "killed": "slurm ended it before it finished (its time limit, memory, node or "
+              "preemption; sacct, which would say which, isn't there)",
+    "not_run": "it never ran: a job it needed failed, or it was cancelled while it waited",
+}
+# What of a log may reach the agent: no terminal control sequences, nor more
+# than so many characters
+_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]")
+MAX_TAIL = 2500
 # What job.sh says as a job starts and finishes (ddml_bench/executors/slurm.py)
 _STARTED = re.compile(r"^ddml-bench: job (\S*) on \S+, (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d): ")
 _ENDED = re.compile(r"^ddml-bench: job (\S*) finished (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d), "
@@ -196,6 +216,8 @@ class Runs(object):
         self._lock = threading.Lock()
         self._worker = None
         self._size = (0.0, None)  # (when, bytes) of the agent's data folder
+        # This server, as the jobs it submits record it: its session
+        self.server = "%s:%d:%d" % (socket.gethostname(), os.getpid(), int(time.time()))
         os.makedirs(settings.runs_dir, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -216,7 +238,7 @@ class Runs(object):
         found = self.simulators()
         plan = {"reference": found["geant4"],
                 "models": [s for name, s in found.items() if name != "geant4"]}
-        return sims.describe(plan, self.estimator.timing)
+        return sims.describe(plan, self.estimator.timing, self.settings)
 
     def _configuration(self, request, data_dir, segments):
         return gun.configuration(request, data_dir, segments,
@@ -375,8 +397,9 @@ class Runs(object):
                            % (len(costed), out["jobs"], settings.max_queued_jobs))
         confidence = worst(rates["simulate"].confidence, rates["reconstruct"].confidence)
         notes = list(dict.fromkeys(rates["simulate"].notes + rates["reconstruct"].notes))
+        outside = sims.outside(request, simulator, self.settings)
         if simulator["name"] != "geant4":
-            notes += sims.notes(request, simulator)
+            notes += sims.notes(request, simulator, self.settings)
         if active is None:
             notes.append("squeue can't be read, so the jobs already queued aren't counted")
         if out["unrecorded"]:
@@ -389,12 +412,17 @@ class Runs(object):
                          "estimates of it take that run's times")
         if not costed and extracts and all(t["status"] == DONE for t in extracts):
             notes.append("everything is made already: get_particles(run_id) has it")
+        longest = max([c["seconds"] for c in costed] or [0.0])
         result = {
             "run_id": run.id,
             "request": request,
             "plan": {
                 "simulator": simulator["name"], "events": request["n_events"],
                 "segments": segments, "jobs": len(costed),
+                "events_per_job": -(-request["n_events"] // segments),
+                "events_per_job_asked": request.get("events_per_job"),
+                "recommended_events_per_job": self.estimator.recommended_events_per_job(rates),
+                "longest_job_hours": _hours(longest),
                 "already_done": sorted({t["stage"] for t in selected if t["status"] == DONE}),
                 "already_queued": len(queued),
                 "complete": bool(extracts) and all(t["status"] == DONE for t in extracts),
@@ -413,6 +441,8 @@ class Runs(object):
                            "lanes": len(used)},
             "confidence": confidence,
             "model_coverage": coverage,
+            "validity": {"inside": not outside, "outside": outside,
+                         "if_outside": self.settings.outside_validity},
             "caps": {
                 "outstanding_cpu_hours": _hours(out["cpu_s"]),
                 "cpu_hours_cap": settings.max_cpu_hours,
@@ -428,7 +458,8 @@ class Runs(object):
         if for_submit:
             return result, {"request": request, "simulator": simulator, "run": run,
                             "plan": plan, "rates": rates, "coverage": coverage,
-                            "segments": segments, "fits": fits, "reasons": reasons}
+                            "segments": segments, "fits": fits, "reasons": reasons,
+                            "outside": outside}
         return result
 
     # ------------------------------------------------------------------
@@ -477,6 +508,12 @@ class Runs(object):
                                 else "the jobs of an earlier submission are still queued; "
                                 "get_status(run_id) follows them"))
             self._write_run(run, context)
+            return response
+        if context["outside"] and self.settings.outside_validity == "refuse":
+            response.update(submitted=False, state=REFUSED, refused=(
+                "it is outside %s's validity (agent.outside_validity is refuse): %s" % (
+                    context["simulator"]["name"], "; ".join(
+                        sims.notes(context["request"], context["simulator"], self.settings)))))
             return response
         if not context["fits"]:
             response.update(submitted=False, state=REFUSED,
@@ -662,7 +699,7 @@ class Runs(object):
                         "simulator": request["simulator"], "pid": request["pid"],
                         "energy": (low + high) / 2,
                         "fixed_s": self.settings.fixed_s[item["kind"]], "log": log,
-                        "submitted": _now()}])
+                        "submitted": _now(), "server": self.server}])
                     ids[task["key"]] = job
                     submitted.append(job)
                     run.log("submitted %s: %s, lane %d, %s, after %s"
@@ -702,9 +739,10 @@ class Runs(object):
             raise RunError("there's no run %s; list_runs() has the agent's runs" % run_id)
         return run
 
-    def _finished(self, job, log):
-        """(status, elapsed seconds) a finished job's slurm log says, or
-        (None, None) if it never started."""
+    def _job_log(self, log):
+        """What a job's slurm log says: {started, status, elapsed_s}; status
+        and elapsed_s only if job.sh got to its last line (a job slurm killed,
+        at its time limit, for its memory, or with its node, never does)."""
         started = finished = status = None
         try:
             with open(log, errors="replace") as stream:
@@ -716,10 +754,99 @@ class Runs(object):
                     begun = _STARTED.match(line)
                     if begun and started is None:
                         started = _stamp(begun.group(2))
-        except OSError:
-            return None, None
+        except (OSError, TypeError):
+            pass
         elapsed = (finished - started).total_seconds() if started and finished else None
-        return status, elapsed
+        return {"started": started is not None, "status": status, "elapsed_s": elapsed}
+
+    def _accounted(self, entries, active):
+        """The jobs' records (the agent's index), each finished one with what
+        slurm's accounting says of it ("final"), asked of sacct once per job
+        and kept in the index."""
+        records = dict((entry["job"], entry) for entry in entries)
+        unknown = [job for job, entry in records.items() if "final" not in entry
+                   and not (active and job in active)]
+        if unknown:
+            found = slurm.accounting(unknown) or {}
+            kept = []
+            for job in unknown:
+                final = found.get(job)
+                if final and final.get("state") in slurm.FINISHED_STATES:
+                    records[job] = dict(records[job], final=final)
+                    kept.append(records[job])
+            if kept:
+                self.index.add(kept)
+        return records
+
+    def _diagnose(self, job, log, entry, task):
+        """Why a job ended without its task done: its cause, in a word, and
+        what slurm and the logs say."""
+        final = (entry or {}).get("final") or {}
+        state = final.get("state")
+        said = self._job_log(log)
+        started = said["started"] or bool(final.get("elapsed_s")) or bool(final.get("node"))
+        if state in ("TIMEOUT", "DEADLINE"):
+            cause = "time_limit"
+        elif state == "OUT_OF_MEMORY":
+            cause = "memory"
+        elif state in ("NODE_FAIL", "BOOT_FAIL"):
+            cause = "node_failure"
+        elif state == "PREEMPTED":
+            cause = "preempted"
+        elif state == "CANCELLED":
+            cause = "cancelled" if started else "not_run"
+        elif state == "FAILED" or (said["status"] not in (None, 0)):
+            cause = "crashed"
+        elif state == "COMPLETED" or said["status"] == 0:
+            cause = "no_output"
+        elif not started:
+            cause = "not_run"
+        else:
+            cause = "killed"
+        found = {"stage": task["stage"], "task": task["name"], "job": job, "cause": cause,
+                 "what": CAUSES[cause], "slurm_state": state,
+                 "exit_code": final.get("exit_code", said["status"]),
+                 "signal": final.get("signal"), "cancelled_by": final.get("cancelled_by"),
+                 "elapsed_s": final.get("elapsed_s", said["elapsed_s"]),
+                 "time_limit_s": final.get("time_limit_s") or (entry or {}).get("time_limit_s"),
+                 "estimate_s": (entry or {}).get("estimate_s"),
+                 "max_rss_mb": final.get("max_rss_mb"), "node": final.get("node")}
+        if cause != "not_run":
+            own = task["params"].get("log") or (task["params"]["base"] + ".log"
+                                                if task["params"].get("base") else None)
+            found.update(log=log, log_tail=_clean(_tail(log, 15)))
+            if own and os.path.isfile(own):
+                found.update(task_log=own, task_log_tail=_clean(_tail(own, 25)))
+        return dict((k, v) for k, v in found.items() if v not in (None, ""))
+
+    def _spend(self, records, active):
+        """CPU hours of the jobs: spent (finished), running (so far), and
+        remaining (by the estimates), and how many finished ones nothing says
+        the time of. Each job is one core, so its CPU time is its wall time."""
+        spent = running = remaining = 0.0
+        unaccounted = 0
+        for job, entry in records.items():
+            estimate = float(entry.get("estimate_s", slurm.UNKNOWN_JOB_S))
+            if active and job in active:
+                if active[job]["state"] == "RUNNING":
+                    running += active[job]["elapsed_s"]
+                    remaining += max(estimate - active[job]["elapsed_s"], 0.0)
+                else:
+                    remaining += estimate
+                continue
+            elapsed = (entry.get("final") or {}).get("elapsed_s")
+            if elapsed is None:
+                said = self._job_log(entry.get("log"))
+                elapsed = said["elapsed_s"] if said["started"] else 0.0
+            if elapsed is None:
+                unaccounted += 1
+            else:
+                spent += elapsed
+        found = {"spent": _hours(spent), "running": _hours(running),
+                 "remaining": _hours(remaining)}
+        if unaccounted:
+            found["unaccounted_jobs"] = unaccounted
+        return found
 
     def status(self, run_id, record_actuals=True):
         run = self._run(run_id)
@@ -737,19 +864,21 @@ class Runs(object):
         plan, graph = self.plan_run(run)
         tasks = [t for t in graph.list if t["status"] in (DONE, TODO, "unneeded")]
         jobs = run.jobs()
-        index = dict((e["job"], e) for e in self.index.of_run(run.id))
+        records = self._accounted(self.index.of_run(run.id), active)
         stages = {}
-        remaining, running_left, failures, actuals = 0.0, [], [], []
+        running_left, pending, failures, not_run, actuals = [], [], [], 0, []
         for task in tasks:
             counts = stages.setdefault(task["stage"], dict(
-                (key, 0) for key in ("done", "running", "pending", "failed", "cancelled",
+                (key, 0) for key in ("done", "running", "pending", "failed", "not_run",
                                      "to_submit")))
             job, _, log = jobs.get(task["key"], (None, None, None))
-            entry = index.get(job) if job else None
+            entry = records.get(job) if job else None
             if task["status"] != TODO:
                 counts["done"] += 1
                 if entry and record_actuals and not entry.get("recorded"):
-                    _, elapsed = self._finished(job, log)
+                    elapsed = (entry.get("final") or {}).get("elapsed_s")
+                    if elapsed is None:
+                        elapsed = self._job_log(log)["elapsed_s"]
                     if elapsed is not None:
                         actuals.append(dict(entry, elapsed_s=elapsed, recorded=_now()))
                 continue
@@ -762,20 +891,18 @@ class Runs(object):
                     else slurm.UNKNOWN_JOB_S
                 if info["state"] == "RUNNING":
                     counts["running"] += 1
-                    left = max(estimate - info["elapsed_s"], 0.0)
-                    running_left.append(left)
-                    remaining += left
+                    running_left.append(max(estimate - info["elapsed_s"], 0.0))
                 else:
                     counts["pending"] += 1
-                    remaining += estimate
+                    pending.append((job, task, estimate, info))
                 continue
-            status, _ = self._finished(job, log)
-            if status is None:
-                counts["cancelled"] += 1
+            found = self._diagnose(job, log, entry, task)
+            if found["cause"] == "not_run":
+                counts["not_run"] += 1
+                not_run += 1
             else:
                 counts["failed"] += 1
-                failures.append({"stage": task["stage"], "job": job, "status": status,
-                                 "log": log, "tail": _tail(log, 12)})
+                failures.append(found)
         if actuals:
             self._record(run, actuals)
         extracts = [t for t in graph.list if t["stage"] == "extract"
@@ -788,37 +915,77 @@ class Runs(object):
             overall = "running" if any(c["running"] for c in stages.values()) else "queued"
         elif state.get("state") in (REFUSED, CANCELLED, INTERRUPTED, FAILED):
             overall = state["state"]
-        elif any(c["failed"] or c["cancelled"] for c in stages.values()):
+        elif failures or not_run:
             overall = FAILED
         elif any(c["to_submit"] for c in stages.values()):
             overall = "not submitted"
         else:
             overall = state.get("state") or "not submitted"
+        spend = self._spend(records, active)
         result.update(state=overall,
                       stages=dict((stage, dict((k, v) for k, v in counts.items() if v))
                                   for stage, counts in stages.items()),
-                      remaining_cpu_hours=_hours(remaining))
+                      cpu_hours=spend, remaining_cpu_hours=spend["remaining"])
         if failures:
-            result["failures"] = failures[:3]
-            result["note"] = ("a job failed, and those waiting for it were cancelled; "
-                              "submit_gun with the same request submits what is left again")
+            result["failures"] = failures[:MAX_FAILURES]
+            if not result["error"]:
+                first = failures[0]
+                result["error"] = "%s job %s (%s): %s" % (first["stage"], first["job"],
+                                                         first["task"], first["what"])
+        if not done and not busy and overall not in (REFUSED,):
+            left = dict((stage, c["failed"] + c["not_run"] + c["to_submit"])
+                        for stage, c in stages.items()
+                        if c["failed"] + c["not_run"] + c["to_submit"])
+            if left:
+                result["resume"] = {
+                    "to_run": left,
+                    "how": "what is made stays: retry_run(run_id) (or submit_gun with the same "
+                           "request) submits only what is left"}
+        if pending:
+            result["queue"] = self._queue_position(plan, pending)
         if busy:
-            soonest = min(running_left) if running_left else 1800
-            wait = int(min(max(soonest, 120), 3600))
+            soonest = min(running_left) if running_left else None
+            queue = result.get("queue") or {}
+            if soonest is None and queue.get("expected_start_in_s") is not None:
+                soonest = queue["expected_start_in_s"] + min(e for _, _, e, _ in pending)
+            wait = int(min(max(1800 if soonest is None else soonest, 120), 3600))
             result["next_check_after_s"] = wait
             result["next_check_after"] = (datetime.datetime.now() + datetime.timedelta(
                 seconds=wait)).replace(microsecond=0).isoformat()
         if done:
             result["note"] = "done: get_particles(run_id) copies the particles into /work"
-        if state.get("state") == CANCELLED and not busy:
+        elif state.get("state") == CANCELLED and not busy:
             result["note"] = "cancelled"
         return result
+
+    def _queue_position(self, plan, pending):
+        """Where the run's pending jobs are in the queue: when slurm expects
+        the first to start (squeue --start), and how many jobs of its
+        partition it ranks above it; neither is reliable, both are rough."""
+        starts = slurm.expected_starts([job for job, _, _, _ in pending])
+        found = {"pending_jobs": len(pending), "reliable": False}
+        waiting = [(job, task) for job, task, _, info in pending
+                   if info.get("reason") != "Dependency"]
+        if starts:
+            job = min(starts, key=starts.get)
+            found["expected_start_in_s"] = int(starts[job])
+            found["expected_start"] = (datetime.datetime.now() + datetime.timedelta(
+                seconds=starts[job])).replace(microsecond=0).isoformat()
+        if waiting:
+            job, task = waiting[0]
+            partition = plan["slurm"]["stages"][task["stage"]].get("partition")
+            ahead = slurm.jobs_ahead(job, partition)
+            if ahead is not None:
+                found["jobs_ahead_in_partition"] = ahead
+                found["partition"] = partition
+        return found
 
     def _record(self, run, actuals):
         """Record the finished jobs' times (actuals.jsonl), once each."""
         self.estimator.actuals.record([dict((k, v) for k, v in entry.items()
-                                            if k != "recorded") for entry in actuals])
-        self.index.add([dict(entry, recorded=entry["recorded"]) for entry in actuals])
+                                            if k not in ("recorded", "final"))
+                                       for entry in actuals])
+        self.index.add(actuals)
 
     # ------------------------------------------------------------------
     # The particles
@@ -922,11 +1089,8 @@ class Runs(object):
         if scope not in ("project", "all"):
             raise RunError("scope is project (the runs asked for from this folder) or all")
         active = slurm.agent_jobs(self.settings) or {}
-        queued_runs = {}
-        for entry in self.index.entries():
-            if entry["job"] in active:
-                queued_runs.setdefault(entry["run_id"], []).append(active[entry["job"]]["state"])
-        found = []
+        entries = self.index.entries()
+        runs = []
         for name in sorted(os.listdir(self.settings.runs_dir)):
             if not gun.is_run_id(name):
                 continue
@@ -937,9 +1101,22 @@ class Runs(object):
             if scope == "project" and self.settings.results_dir not in record.get(
                     "results_dirs", []):
                 continue
+            runs.append((run, record))
+        listed = set(run.id for run, _ in runs)
+        # What slurm's accounting says of their finished jobs, asked once
+        records = self._accounted([e for e in entries if e.get("run_id") in listed
+                                   or e.get("server") == self.server], active)
+        jobs_of = {}
+        for job, entry in records.items():
+            jobs_of.setdefault(entry["run_id"], {})[job] = entry
+        found = []
+        totals = {"spent": 0.0, "running": 0.0, "remaining": 0.0}
+        for run, record in runs:
+            mine = jobs_of.get(run.id, {})
+            states = [active[job]["state"] for job in mine if job in active]
             saved = run.state.get("state")
-            if name in queued_runs:
-                overall = "running" if "RUNNING" in queued_runs[name] else "queued"
+            if states:
+                overall = "running" if "RUNNING" in states else "queued"
             elif saved == SUBMITTING:
                 overall = SUBMITTING
             elif os.path.isfile(run.particles_path) or self._all_extracted(run):
@@ -952,10 +1129,20 @@ class Runs(object):
                 overall = "not submitted"
             if state and overall != state:
                 continue
-            found.append({"run_id": name, "state": overall, "request": record.get("request"),
-                          "created": record.get("created"),
+            spend = self._spend(mine, active)
+            for key in totals:
+                totals[key] += spend[key]
+            found.append({"run_id": run.id, "state": overall, "request": record.get("request"),
+                          "cpu_hours": spend, "created": record.get("created"),
                           "updated": run.state.get("updated")})
-        return {"runs": found, "scope": scope}
+        session = self._spend(dict((job, entry) for job, entry in records.items()
+                                   if entry.get("server") == self.server), active)
+        return {"runs": found, "scope": scope,
+                "cpu_hours": dict((key, round(value, 3)) for key, value in totals.items()),
+                "this_session_cpu_hours": session,
+                "note": "cpu_hours: spent by the runs' finished jobs, running so far, and "
+                        "remaining by the estimates of their queued ones; the session's are "
+                        "those of the jobs this server submitted"}
 
     @staticmethod
     def _all_extracted(run):
@@ -993,6 +1180,73 @@ class Runs(object):
                 "note": "cancelled %d job(s)%s" % (
                     len(to_cancel), "; its submission was stopped too"
                     if run.id in self._cancelled else "")}
+
+    def retry(self, run_id):
+        """Submit what of a run is left (its request again): what it made
+        stays, and the jobs still queued are waited for."""
+        run = self._run(run_id)
+        request = dict(run.record["request"])
+        _, _, again, _, _, _ = self._prepare(request)
+        if again.id != run.id:
+            raise RunError("the simulator or the software changed since run %s was made, so "
+                           "its request is now the run %s, which starts afresh: submit_gun "
+                           "with the request makes it" % (run.id, again.id))
+        return self.submit(request)
+
+    def delete(self, run_id):
+        """Delete a run's data from the agent's data folder: its inputs,
+        what is left of its simulations and reconstructions, its particles
+        and logs. Not the copy in the launch folder, which is the agent's to
+        delete from the box (the server doesn't delete there: nothing there
+        can be trusted not to lead elsewhere)."""
+        run = self._run(run_id)
+        with self._lock:
+            if run.id in self._pending:
+                raise RunError("run %s is being submitted: cancel_run(run_id) first" % run.id)
+        if run.state.get("state") == SUBMITTING and _alive(run.state.get("server")):
+            raise RunError("run %s is being submitted by another server: cancel it there, or "
+                           "wait" % run.id)
+        active = slurm.agent_jobs(self.settings)
+        if active is None:
+            raise RunError("squeue can't say whether run %s has jobs queued, so it wasn't "
+                           "deleted" % run.id)
+        queued = sorted({e["job"] for e in self.index.of_run(run.id) if e["job"] in active}
+                        | {job for job, _, _ in run.jobs().values() if job in active})
+        if queued:
+            raise RunError("run %s has %d job(s) queued or running: cancel_run(run_id) first"
+                           % (run.id, len(queued)))
+        record = run.record
+        asked = record.get("results_dirs", [])
+        if self.settings.results_dir not in asked:
+            raise RunError("run %s was asked for from other projects, not this one, so it isn't "
+                           "this project's to delete" % run.id)
+        _, box_dir = self.settings.results_of(run.id)
+        others = [folder for folder in asked if folder != self.settings.results_dir]
+        if others:
+            record["results_dirs"] = others
+            _write_json(run.request_path, record)
+            return {"run_id": run.id, "deleted": False,
+                    "note": "%d other project(s) asked for this run too, so its data stays for "
+                            "them; it is no longer among this project's runs (list_runs). The "
+                            "copy in %s is yours to delete from the box" % (len(others),
+                                                                            box_dir)}
+        runs_dir = os.path.realpath(self.settings.runs_dir)
+        if os.path.islink(run.dir) or os.path.dirname(os.path.realpath(run.dir)) != runs_dir:
+            raise RunError("run %s's folder isn't where the agent's runs are; it wasn't deleted"
+                           % run.id)
+        size = 0
+        for root, _, files in os.walk(run.dir):
+            for name in files:
+                try:
+                    size += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    pass
+        shutil.rmtree(run.dir)
+        self._size = (0.0, None)
+        return {"run_id": run.id, "deleted": True, "freed_gb": round(size / 1e9, 3),
+                "note": "its data in the agent's data folder is deleted (its jobs stay in the "
+                        "spend records); the copy in %s is yours to delete from the box"
+                        % box_dir}
 
     # ------------------------------------------------------------------
     # Housekeeping
@@ -1060,6 +1314,12 @@ def _stamp(text):
         return datetime.datetime.strptime(text.strip(), "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
+
+
+def _clean(text):
+    """A log's text as it may reach the agent."""
+    text = _CONTROL.sub("", text)
+    return text[-MAX_TAIL:]
 
 
 def _tail(path, lines=20):

@@ -2,18 +2,28 @@
 """A stand-in for slurm's squeue, for the tests: the pending jobs of the fake
 sbatch, as squeue -h -o FORMAT lists them, FORMAT being fields separated by |:
 %i (the job's ID), %T (its state), %r (why it waits), %j (its name), %M (the
-time it has run) and %k (its comment)."""
+time it has run), %k (its comment), %Q (its priority, the earlier the
+higher) and %S (when it is expected to start: 10 minutes from now, if it
+waits for no other job; N/A if it does). -j IDS lists only those jobs, -t
+PENDING only pending ones (all are), -p PARTITION those of the partition
+(--partition), and --start is allowed.
 
+$FAKE_SLURM_DIR/others.json, if there, has other users' pending jobs:
+[{"id": ..., "priority": ..., "partition": ...}], listed but for -u.
+"""
+
+import datetime
 import json
 import os
 import sys
 
-state_file = os.path.join(os.environ["FAKE_SLURM_DIR"], "jobs.json")
-FIELDS = ("%i", "%T", "%r", "%j", "%M", "%k")
-fields = sys.argv[sys.argv.index("-o") + 1].split("|") if "-o" in sys.argv else []
-if not fields or any(field not in FIELDS for field in fields):
-    print("squeue (fake): only -o with %s, separated by |" % " ".join(FIELDS), file=sys.stderr)
-    sys.exit(1)
+DIR = os.environ["FAKE_SLURM_DIR"]
+FIELDS = ("%i", "%T", "%r", "%j", "%M", "%k", "%Q", "%S")
+START_IN = datetime.timedelta(minutes=10)
+
+
+def value(args, name):
+    return args[args.index(name) + 1] if name in args else None
 
 
 def option(job, name):
@@ -23,18 +33,53 @@ def option(job, name):
     return ""
 
 
-jobs = {}
-if os.path.exists(state_file):
-    with open(state_file) as stream:
-        jobs = json.load(stream)["jobs"]
-for job in sorted(jobs.values(), key=lambda j: int(j["id"])):
-    if job["state"] != "PENDING":
-        continue
-    states = [jobs[dep]["state"] for dep in job["after"]]
-    if any(state in ("FAILED", "CANCELLED") for state in states):
-        reason = "DependencyNeverSatisfied"
-    else:
-        reason = "Dependency" if job["after"] else "Priority"
-    values = {"%i": job["id"], "%T": "PENDING", "%r": reason, "%j": option(job, "--job-name"),
-              "%M": "0:00", "%k": option(job, "--comment")}
-    print("|".join(values[field] for field in fields))
+def main(args):
+    fields = value(args, "-o").split("|") if "-o" in args else []
+    if not fields or any(field not in FIELDS for field in fields):
+        print("squeue (fake): only -o with %s, separated by |" % " ".join(FIELDS),
+              file=sys.stderr)
+        return 1
+    if value(args, "-t") not in (None, "PENDING"):
+        print("squeue (fake): only -t PENDING", file=sys.stderr)
+        return 1
+    only = set(value(args, "-j").split(",")) if "-j" in args else None
+    partition = value(args, "-p")
+    jobs = {}
+    path = os.path.join(DIR, "jobs.json")
+    if os.path.exists(path):
+        with open(path) as stream:
+            jobs = json.load(stream)["jobs"]
+    start = (datetime.datetime.now() + START_IN).strftime("%Y-%m-%dT%H:%M:%S")
+    lines = []
+    for job in sorted(jobs.values(), key=lambda j: int(j["id"])):
+        if job["state"] != "PENDING":
+            continue
+        states = [jobs[dep]["state"] for dep in job["after"]]
+        if any(state in ("FAILED", "CANCELLED") for state in states):
+            reason = "DependencyNeverSatisfied"
+        else:
+            reason = "Dependency" if any(state == "PENDING" for state in states) else "Priority"
+        lines.append(({"%i": job["id"], "%T": "PENDING", "%r": reason,
+                       "%j": option(job, "--job-name"), "%M": "0:00",
+                       "%k": option(job, "--comment"), "%Q": str(100000 - int(job["id"])),
+                       "%S": start if reason == "Priority" else "N/A"},
+                      option(job, "--partition")))
+    path = os.path.join(DIR, "others.json")
+    if os.path.exists(path) and "-u" not in args:
+        with open(path) as stream:
+            for other in json.load(stream):
+                lines.append(({"%i": str(other["id"]), "%T": "PENDING", "%r": "Priority",
+                               "%j": "someone-else", "%M": "0:00", "%k": "",
+                               "%Q": str(other["priority"]), "%S": "N/A"},
+                              other.get("partition", "")))
+    for values, its_partition in lines:
+        if only is not None and values["%i"] not in only:
+            continue
+        if partition and its_partition != partition:
+            continue
+        print("|".join(values[field] for field in fields))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

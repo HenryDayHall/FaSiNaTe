@@ -18,21 +18,43 @@ budget.
    given only showers of its trigger, e.g. photons above 10 GeV entering the
    ECAL; Geant4 simulates the rest), the gun's limits and the caps.
 2. `time_estimate_gun(...)` before submitting anything. It costs nothing. Read
-   `cpu_hours`, `wall_hours`, `confidence` and `caps`. Scale `n_events` with
-   `per_event_s` and `fixed_per_job_s` yourself instead of calling it for each
-   number; `caps.max_events_that_fit` is the most that fits now.
+   `cpu_hours`, `wall_hours`, `confidence`, `caps` and `validity`. Scale
+   `n_events` with `per_event_s` and `fixed_per_job_s` yourself instead of
+   calling it for each number; `caps.max_events_that_fit` is the most that
+   fits now.
 3. `submit_gun(...)` with exactly the same options. It returns a `run_id` at
    once and submits in the background. A refusal (`submitted: false`) says why
    and how much headroom is left: make the request smaller, or wait for the
    queued runs.
 4. `get_status(run_id)` no sooner than its `next_check_after`. Nothing changes
    between jobs, so don't poll; do other work, or end your turn and say when
-   to look again.
+   to look again. `queue` says when slurm expects the first pending job to
+   start (a guess: `reliable` is false).
 5. `get_particles(run_id)` once it is `done`: the file is then at
    `/work/fasinate/<run_id>/particles.npz`.
 
-`list_runs()` finds runs from earlier sessions. `cancel_run(run_id)` stops a
-run you no longer need.
+`list_runs()` finds runs from earlier sessions, with the CPU hours each took.
+`cancel_run(run_id)` stops a run you no longer need, and `delete_run(run_id)`
+deletes its files on the cluster once you won't need it again (the copy in
+`/work` is yours to delete).
+
+## When a run fails
+
+`get_status` lists `failures`, each with a `cause`, what slurm said, and the
+ends of the job's logs (`log_tail`, and `task_log_tail`, the program's own).
+Jobs that never started because one before them failed are `not_run`, not
+failures. Then:
+
+- `node_failure`, `preempted`, or a `crashed` job whose logs point at the
+  cluster (a file system, a node): `retry_run(run_id)`. Only what is missing
+  runs again; what was made stays.
+- `time_limit`: the same jobs would time out again. Submit the request with a
+  smaller `events_per_job` (it is a new run), e.g. half the `events_per_job`
+  of the estimate's plan.
+- `memory`: smaller jobs rarely help, as events are simulated one at a time;
+  say what happened, with `max_rss_mb`.
+- `crashed` with a program error in the logs, or `no_output`: retrying won't
+  help; report the tails rather than spending more.
 
 ## Spending well
 
@@ -45,6 +67,15 @@ run you no longer need.
   sample.
 - A model only speeds up what its trigger covers (`model_coverage`); below its
   energy threshold, or for other particles, the model run costs Geant4's time.
+- `validity.inside: false` means the request reaches beyond what the model was
+  trained on (`outside` says which quantity, asked and valid). Results there
+  aren't the model's to trust; say so, or keep the request inside. A
+  configuration may refuse such requests (`if_outside: refuse`).
+- `cpu_hours.spent` in `get_status` and `list_runs` is what was used; report
+  it with your results.
+- `events_per_job` sizes the jobs: by default each simulation job is sized
+  to take about an hour (`recommended_events_per_job`). Leave it, unless a run
+  timed out.
 
 ## The gun
 
