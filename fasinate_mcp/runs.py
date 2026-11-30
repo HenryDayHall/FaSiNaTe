@@ -50,6 +50,7 @@ from ddml_bench.layout import segment_bounds
 from ddml_bench.models import ModelError, load_models, reference
 
 from . import request as gun
+from . import results
 from . import simulators as sims
 from . import slurm
 from .estimate import STAGE_KIND, Estimator, slurm_seconds, time_limit, worst
@@ -840,18 +841,22 @@ class Runs(object):
             os.path.getmtime(p) > os.path.getmtime(run.particles_path) for p in parts)
         if stale:
             self._merge(run, record, parts)
-        host_dir, box_dir = self.settings.results_of(run.id)
-        os.makedirs(host_dir, exist_ok=True)
-        target = os.path.join(host_dir, "particles.npz")
-        if not os.path.isfile(target) or os.path.getmtime(target) < os.path.getmtime(
-                run.particles_path) or os.path.getsize(target) != os.path.getsize(
-                run.particles_path):
-            partial = os.path.join(host_dir, ".particles.npz.partial")
-            shutil.copyfile(run.particles_path, partial)
-            os.replace(partial, target)
-        _write_json(os.path.join(host_dir, "request.json"),
-                    {"run_id": run.id, "request": record["request"],
-                     "software": record.get("software")})
+        # The copies in the launch folder, which the agent can change: written
+        # without following anything it may have put there (results.py)
+        parts, box_dir = self.settings.results_of(run.id)
+        request = json.dumps({"run_id": run.id, "request": record["request"],
+                              "software": record.get("software")}, indent=1, sort_keys=True,
+                             default=str) + "\n"
+        try:
+            with results.Folder(self.settings.launch_dir, parts) as folder:
+                if not folder.current("particles.npz", run.particles_path):
+                    folder.write("particles.npz", source=run.particles_path)
+                folder.write("request.json", data=request.encode())
+        except results.ResultsError as error:
+            raise RunError(str(error))
+        except OSError as error:
+            raise RunError("copying the particles into %s failed: %s"
+                           % (os.path.join(self.settings.launch_dir, *parts), error))
         with np.load(run.particles_path, allow_pickle=False) as data:
             result = {"run_id": run.id, "path": box_dir + "/particles.npz",
                       "request_path": box_dir + "/request.json",

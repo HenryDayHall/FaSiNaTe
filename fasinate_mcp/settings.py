@@ -65,6 +65,10 @@ class Settings(object):
         self.results_dir = os.path.abspath(results_dir)
         self.launch_dir = os.path.abspath(launch_dir or os.path.dirname(self.results_dir))
         self.box_path = box_path.rstrip("/") or "/"
+        if not _within(self.results_dir, self.launch_dir) or os.path.realpath(
+                self.results_dir) == os.path.realpath(self.launch_dir):
+            raise SettingsError("the results folder (%s) should be inside the folder the box "
+                                "sees (%s)" % (self.results_dir, self.launch_dir))
         if not self.data_dir:
             raise SettingsError("agent.data_dir is empty")
         if _within(self.data_dir, self.launch_dir) or _within(self.launch_dir, self.data_dir):
@@ -141,10 +145,10 @@ class Settings(object):
         return os.path.join(self.bench_data_dir, TIMING_DIR, TIMING_SUMMARY)
 
     def results_of(self, run_id):
-        """The folder of a run's copy in the launch folder, and how the box
-        sees it."""
+        """The folders from the launch folder to a run's copy there, and how
+        the box sees that copy's folder."""
         relative = os.path.relpath(os.path.join(self.results_dir, run_id), self.launch_dir)
-        return (os.path.join(self.results_dir, run_id),
+        return (relative.split(os.sep),
                 self.box_path.rstrip("/") + "/" + relative.replace(os.sep, "/"))
 
     def lane_name(self, lane):

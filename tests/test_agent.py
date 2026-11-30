@@ -306,6 +306,47 @@ def test_a_gun_is_run_and_its_particles_handed_over(agent):
     assert os.path.isfile(path)
 
 
+def test_the_copies_follow_nothing_the_agent_put_in_the_launch_folder(agent, tmp_path):
+    """The box can write anywhere in the launch folder, and the server writes
+    there as the user: a symlink the agent leaves on the way, or in place of
+    a file, must not send the copies outside it."""
+    from fasinate_mcp.service import ToolError
+    import numpy as np
+    run_id = agent.submit_gun(**REQUEST)["run_id"]
+    assert wait_for(agent, run_id)["state"] == "done"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "precious"
+    victim.write_text("precious\n")
+    results = os.path.join(agent.launch, "fasinate")
+
+    # The run's folder, or the results folder, a symlink to a folder elsewhere
+    os.makedirs(results)
+    os.symlink(str(outside), os.path.join(results, run_id))
+    with pytest.raises(ToolError, match="isn't a folder"):
+        agent.get_particles(run_id)
+    os.remove(os.path.join(results, run_id))
+    os.rmdir(results)
+    os.symlink(str(outside), results)
+    with pytest.raises(ToolError, match="isn't a folder"):
+        agent.get_particles(run_id)
+    os.remove(results)
+    assert sorted(os.listdir(str(outside))) == ["precious"]
+
+    # The files symlinks to a file elsewhere: replaced, not written through
+    folder = os.path.join(results, run_id)
+    os.makedirs(folder)
+    for name in ("particles.npz", "request.json"):
+        os.symlink(str(victim), os.path.join(folder, name))
+    agent.get_particles(run_id)
+    assert victim.read_text() == "precious\n"
+    for name in ("particles.npz", "request.json"):
+        assert not os.path.islink(os.path.join(folder, name))
+    with np.load(os.path.join(folder, "particles.npz"), allow_pickle=False) as data:
+        assert len(data["true_pdg"]) == REQUEST["n_events"]
+    assert sorted(os.listdir(folder)) == ["particles.npz", "request.json"]
+
+
 def test_segments_are_merged_in_order(agent):
     import numpy as np
     agent.settings.segment_hours = 1e-6

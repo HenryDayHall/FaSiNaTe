@@ -99,7 +99,7 @@ There is no watchdog (`scrontab` isn't allowed), and nothing needs one: a job ca
 ### Where the files are
 
 - **The agent's data folder**, `agent.data_dir` (by default `<paths.data_dir>_agent`, beside the benchmark's data folder, not in it, and seen by the compute nodes): `runs/<run_id>/` (`request.json`, `config.yaml`, `state.json`, `submit.log`, `particles.npz`, and `data/`, the run's data folder with its submissions in `data/slurm/`), `jobs.jsonl` (every job the agent submitted, with its estimate), `actuals.jsonl`, `logs/` (the server's) and the lock. The box can't see any of it, and the server refuses a data folder inside the project.
-- **`/work/fasinate/<run_id>/`** in the box, which is `fasinate/<run_id>/` of the project on the host: each finished run's `particles.npz` and `request.json`, copied there by `get_particles`. The agent can do what it likes with the copies; deleting one only means the next `get_particles` copies it again.
+- **`/work/fasinate/<run_id>/`** in the box, which is `fasinate/<run_id>/` of the project on the host: each finished run's `particles.npz` and `request.json`, copied there by `get_particles`. The agent can do what it likes with the copies; deleting one only means the next `get_particles` copies it again. As the box can write anywhere in the project and the server writes there as you, nothing below the project folder is trusted ([`fasinate_mcp/results.py`](../fasinate_mcp/results.py)): each folder on the way is opened without following a symlink, relative to the one above it, and each file is written to a new name of its own and renamed over the old one, so a symlink the agent leaves there is replaced, not written through, and a symlinked folder is refused.
 
 ## Running it
 
