@@ -72,4 +72,4 @@ jobs:
             generate_input.sh simulate_geant4.sh simulate_models.sh reconstruct_simulation.sh \
             observables_from_reconstruction.sh plot_observables.sh setup.sh scripts/*.sh \
             slurm_timing.sh timing.sh timing_summary.sh low_cost.sh \
-            scripts/fasinate-mcp fasinate_mcp/opencode-c.sh
+            scripts/fasinate-mcp fasinate_mcp/opencode-c.sh update_leaderboard.sh
