@@ -1,6 +1,6 @@
 # The agent tool
 
-`fasinate_mcp/` makes FaSiNaTe a tool an agent can use: an MCP server that an agent harness (opencode in [opencode-c](https://github.com/HenryDayHall/opencode-c)'s box, or any MCP client) asks for a particle gun. FaSiNaTe generates the events, simulates them with Geant4 or one of the models, reconstructs them with ILD's standard reconstruction, and hands back the reconstructed particles as an `.npz` file that numpy reads. Everything runs as slurm jobs of the user who started the server, within caps the server holds.
+`fasinate_mcp/` makes FaSiNaTe a tool an agent can use: an MCP server that an agent harness (opencode in [opencode-c](https://gitlab.desy.de/henry.day-hall/opencode-c/-/tree/fasinate-mcp)'s box, or any MCP client) asks for a particle gun. FaSiNaTe generates the events, simulates them with Geant4 or one of the models, reconstructs them with ILD's standard reconstruction, and hands back the reconstructed particles as an `.npz` file that numpy reads. Everything runs as slurm jobs of the user who started the server, within caps the server holds.
 
 The server is a thin layer over the harness ([harness.md](harness.md)): a request becomes a plan (`make_plan()`, with a configuration of the request's own), what is done comes from `Graph(plan).find_status()`, and the jobs are the slurm executor's, run by `ddml-bench run-task`. Nothing new keeps state beyond the files the pipeline writes, the submissions' `jobs.tsv`, and the server's record of the jobs it submitted.
 
