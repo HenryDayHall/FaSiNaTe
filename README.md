@@ -12,7 +12,7 @@ FaSiNaTe benchmarks generative fast-simulation models of calorimeter showers in 
 
 *Single photons of 10–100 GeV, CaloClouds3 (orange) against Geant4 (grey), with the relative deviation below*
 
-See our most recent results on the [leader board](./leaderboard.html).
+See our most recent results on the [leader board](https://raw.githack.com/HenryDayHall/FaSiNaTe/main/leaderboard.html).
 
 More: [the stages, observables and figures](docs/stages.md) · [the models](docs/models.md)
 
