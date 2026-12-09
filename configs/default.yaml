@@ -486,6 +486,55 @@ observables:
     # (two samples of N from one distribution that fills k bins give about
     # (k - 1) / 4N), so compare it between models drawn in the same bins.
     metric: jensen_shannon
+  # The number of cells each shower occupies: its reconstructed hits with
+  # energy (each a cell), against the incident photon's energy. The figures
+  # show its distribution at each incident energy in energies, a figure each.
+  occupancy:
+    scenarios: [single_photon]
+    hit_collections: [EcalBarrelCollectionRec]
+    # How the figures draw it (changing these needs no measuring again, only
+    # plotting): the incident energies (GeV), a figure each (null for every
+    # energy measured), and the number of bins of each, across Geant4's
+    # occupancies at that energy (but its lowest and highest 0.1%, with a
+    # tenth of that span more either side; whole numbers of cells to a bin).
+    energies: [10, 50, 100]
+    n_bins: 50
+    # How it is compared to Geant4: the Jensen-Shannon divergence of the
+    # fractions of the showers in the bins (and, in metrics.csv, the
+    # Wasserstein distance, in cells).
+    metric: jensen_shannon
+  # The total energy of each shower's reconstructed hits, as the ECAL's
+  # calibration gives it (the energy deposited in the calorimeter), against
+  # the incident photon's energy; drawn as the occupancy is.
+  deposited_energy:
+    scenarios: [single_photon]
+    hit_collections: [EcalBarrelCollectionRec]
+    # As the occupancy's (the Wasserstein distance in GeV).
+    energies: [10, 50, 100]
+    n_bins: 50
+    metric: jensen_shannon
+  # The energies of the reconstructed hits, each a cell: the number of hits
+  # in bins of their energy, of each input file. The figures show the mean
+  # number of cells per event per decade of their energy, on logarithmic
+  # axes, of the files at each incident energy in energies.
+  cell_energy:
+    scenarios: [single_photon]
+    hit_collections: [EcalBarrelCollectionRec]
+    # The bins, spaced evenly in the logarithm of the energy: from the first to
+    # the last of energy_range (GeV), n_bins of them, 20 to a decade, well
+    # beyond the reconstructed hits (above half a MIP, which is 6.4 MeV in the
+    # ECAL's first 20 layers). These are measured (the hits aren't kept), so
+    # changing them means measuring again; the figures leave out the bins
+    # every simulator has empty.
+    energy_range: [1.0e-4, 100]
+    n_bins: 120
+    # The incident energies (GeV) drawn, a figure each, as the occupancy's
+    # (only drawing).
+    energies: [10, 50, 100]
+    # How it is compared to Geant4: the Jensen-Shannon divergence of the
+    # numbers of cells in the bins (and, in metrics.csv, the Wasserstein
+    # distance, in decades of the cell energy).
+    metric: jensen_shannon
 
 # Published data that the pipeline fetches instead of making it: before a run
 # works out what is to do, each published input that this configuration would

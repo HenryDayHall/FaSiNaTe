@@ -1,6 +1,7 @@
 """The figures: what each kind of profile is drawn as, and how it is compared;
 and the energy linearity and resolution, with their fits."""
 
+import csv
 import json
 import os
 import types
@@ -910,3 +911,222 @@ def test_a_model_is_drawn_as_described_now_not_as_when_measured(tmp_path, monkey
     for name in ("fetched", "broken"):
         other = plot.Simulator(stored_style(tmp_path, name, "Other", "#fedcba", "--"))
         assert (other.label, other.color, other.linestyle) == ("Other", "#fedcba", "--")
+
+
+# ---------------------------------------------------------------------------
+# The spectra of the showers' hits, at each incident energy drawn: the
+# occupancy and the deposited energy, stored per event, and the cell energy,
+# a profile of each file
+
+
+def test_the_bins_of_a_spectrum_span_the_references_values():
+    rng = np.random.default_rng(5)
+    values = rng.normal(1000, 50, 20000)
+    low, high = np.quantile(values, [plot.SPECTRUM_TAIL, 1 - plot.SPECTRUM_TAIL])
+    margin = plot.SPECTRUM_MARGIN * (high - low)
+    edges = plot.spectrum_edges(values, 40)
+    assert len(edges) == 41
+    np.testing.assert_allclose(edges[[0, -1]], [low - margin, high + margin])
+    # Of whole numbers, each bin holds as many of them, its edges halfway
+    # between two, and there are no more bins than asked for
+    edges = plot.spectrum_edges(np.round(values), 40, whole=True)
+    widths = np.diff(edges)
+    assert len(edges) <= 41 and (widths == widths[0]).all() and widths[0] == int(widths[0])
+    assert (edges % 1 == 0.5).all()
+    assert edges[0] <= np.floor(low - margin) and edges[-1] >= np.ceil(high + margin)
+    # finer than a whole number, one to a bin
+    assert np.diff(plot.spectrum_edges([3, 4, 4, 5, 7], 50, whole=True)).max() == 1
+    # none below 0, and values all the same still have a bin
+    assert plot.spectrum_edges([0, 1, 2], 10)[0] == 0
+    assert list(plot.spectrum_edges([7, 7, 7], 10, whole=True)) == [6.5, 7.5]
+    edges = plot.spectrum_edges([2.0, 2.0], 5)
+    assert edges[0] < 2.0 < edges[-1] and len(edges) == 6
+    assert plot.spectrum_edges([np.nan], 5) is None
+
+
+def spectra_sample(scale, seed, energies=(10.0, 20.0, 50.0), n=3000):
+    """Of each event: its occupancy, about 40 E^0.8 cells times scale, its
+    deposited energy, about E times scale, and its incident energy (as float32
+    momenta give it); n events of each energy."""
+    rng = np.random.default_rng(seed)
+    true = np.repeat(np.asarray(energies, dtype=float), n) * (1 + rng.normal(0, 1e-7, n * len(
+        energies)))
+    return {"cells": rng.poisson(40 * scale * true ** 0.8),
+            "total": rng.normal(scale * true, 0.17 * np.sqrt(true)), "true": true}
+
+
+def spectra_simulator(name, label, color, linestyle, stored):
+    """A simulator that measured the occupancy and the deposited energy."""
+    return angle_simulator(name, label, color, linestyle, stored)
+
+
+def test_the_spectra_are_drawn_at_the_incident_energies_asked_for(figures, tmp_path, capsys):
+    geant4 = spectra_simulator("geant4", "Geant4", "#8c8c8c", "-", spectra_sample(1.0, 1))
+    model = spectra_simulator("model", "Model", "#e66100", "--", spectra_sample(1.03, 2))
+    settings = {"energies": [10, 50, 100], "n_bins": 30}
+    results, fits = plot.spectrum_figures("occupancy", "single_photon", [geant4, model], geant4,
+                                          settings, str(tmp_path), "", ["png"])
+    # A figure at 10 and at 50 GeV, none at 20 (not asked for) or 100 (not measured)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "occupancy_10GeV__single_photon.png", "occupancy_50GeV__single_photon.png"]
+    assert "geant4 of single_photon has no events at 100 GeV, so there's no figure of it" \
+        in capsys.readouterr().err
+    assert fits == [] and [result[1:3] for result in results] == [
+        (energy, metric) for energy in ("10GeV", "50GeV") for metric in ("JS", "W1")]
+
+    for figure, energy, (simulator, _, _, value), (_, _, _, w_value) in zip(
+            figures, (10, 50), results[::2], results[1::2]):
+        top, bottom = figure.axes
+        assert bottom.get_xlabel() == r"Occupied cells $N_\mathrm{cells}$"
+        assert top.get_ylabel() == "Fraction of showers per cell"
+        # The bins across Geant4's occupancies at that energy, whole cells to a bin
+        cells = [np.asarray(s.stored(None, None)["cells"])[
+            np.abs(s.stored(None, None)["true"] - energy) < 1e-3] for s in (geant4, model)]
+        edges = plot.spectrum_edges(cells[0], 30, whole=True)
+        assert top.get_xlim() == (edges[0], edges[-1]) and len(edges) <= 31
+        # Each simulator's fraction of its showers in each bin, per cell
+        fractions = [np.histogram(c, edges)[0] / c.size for c in cells]
+        for values, expected in zip(drawn_steps(top), (fractions[0], fractions[0],
+                                                       fractions[1])):
+            np.testing.assert_allclose(values, expected / np.diff(edges))
+        # compared by the Jensen-Shannon divergence of the fractions, and by
+        # their Wasserstein distance, in cells: the model's are 3% more
+        assert simulator is model
+        assert value == pytest.approx(plot.jensen_shannon(*fractions))
+        assert w_value == pytest.approx(plot.wasserstein(*fractions, edges))
+        assert w_value == pytest.approx(0.03 * np.mean(cells[0]), rel=0.15)
+        (note,) = [text.get_text() for text in top.texts]
+        assert note.startswith("single_photon, %d GeV\n3000 showers (Geant4)" % energy), note
+
+
+def test_the_deposited_energy_and_every_energy_measured(figures, tmp_path, capsys):
+    """energies null draws every incident energy measured; a simulator without
+    events at one is left out of its figure, which says so."""
+    geant4 = spectra_simulator("geant4", "Geant4", "#8c8c8c", "-", spectra_sample(1.0, 1))
+    model = spectra_simulator("model", "Model", "#e66100", "--",
+                              spectra_sample(0.98, 2, energies=(10.0, 50.0)))
+    results, _ = plot.spectrum_figures("deposited_energy", "single_photon", [geant4, model],
+                                       geant4, {"energies": None}, str(tmp_path), "", ["png"])
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        "deposited_energy_%dGeV__single_photon.png" % e for e in (10, 20, 50))
+    assert "model has no events of single_photon at 20 GeV, so it isn't in its " \
+        "deposited_energy figure" in capsys.readouterr().err
+    assert [result[1] for result in results if result[2] == "JS"] == ["10GeV", "50GeV"]
+    ten = figures[0]
+    assert ten.axes[1].get_xlabel() == r"Deposited energy $E_\mathrm{dep}$ [GeV]"
+    assert ten.axes[0].get_ylabel() == "Fraction of showers per GeV"
+    # 50 bins by default, across Geant4's energies: the model's, 2% lower, are
+    # about 0.2 GeV lower at 10 GeV
+    edges = np.linspace(*ten.axes[0].get_xlim(), 51)
+    assert len(drawn_steps(ten.axes[0])[0]) == 50
+    w_value = next(r[3] for r in results if r[1:3] == ("10GeV", "W1"))
+    assert w_value == pytest.approx(0.2, rel=0.3)
+    assert edges[0] < 9 and edges[-1] > 11
+
+
+def cell_energy_file(folder, name, label, scale, seed, energies=(10.0, 50.0), n=200,
+                     shift=0.0):
+    """The .npz file of a simulator's measured cell energies, a file of n
+    events at each energy: about 30 E^0.8 cells each, scale times as many, log-
+    normal about 20 MeV (shifted by shift decades), above 3 MeV; and the
+    occupancy of each event."""
+    rng = np.random.default_rng(seed)
+    settings = {"energy_range": [1e-4, 100], "n_bins": 120}
+    edges = measure.bin_edges(measure.cell_energy_profiles("cell_energy", settings)[0][1])
+    sums, squares, cells = [], [], []
+    for energy in energies:
+        per_event = []
+        for _ in range(n):
+            count = rng.poisson(30 * scale * energy ** 0.8)
+            hits = 10 ** rng.normal(np.log10(0.02) + shift, 0.5, count)
+            hits = hits[hits > 3e-3]
+            per_event.append(np.histogram(hits, edges)[0])
+            cells.append(len(hits))
+        per_event = np.array(per_event, dtype=float)
+        sums.append(per_event.sum(axis=0))
+        squares.append((per_event ** 2).sum(axis=0))
+    key = "cell_energy__single_photon__cells__"
+    data = {"meta__simulator": np.array(name), "meta__label": np.array(label),
+            "meta__color": np.array("#e66100"), "meta__linestyle": np.array('"--"'),
+            "single_photon__files": np.array(["rec_output/single_photon/%s/gamma_%gGeV_"
+                                              "REC.edm4hep.root" % (name, e) for e in energies]),
+            "single_photon__seeds": np.full(len(energies), -1),
+            "single_photon__n_events": np.full(len(energies), n),
+            "single_photon__n_no_primary": np.zeros(len(energies), dtype=np.int64),
+            # (as float32 momenta give them)
+            "single_photon__true_energy": np.asarray(energies) * (1 + 1e-7),
+            key + "edges": edges, key + "sum": np.array(sums),
+            key + "sum_sq": np.array(squares),
+            key + "settings": np.array(json.dumps(dict(settings, scenarios=["single_photon"],
+                                                       hit_collections=["EcalBarrelCollectionRec"]),
+                                                  sort_keys=True)),
+            "occupancy__single_photon__cells": np.array(cells),
+            "occupancy__single_photon__true": np.repeat(energies, n),
+            "occupancy__single_photon__settings": np.array("{}")}
+    path = os.path.join(str(folder), name + ".npz")
+    np.savez(path, **data)
+    return path, edges, np.array(sums) / n
+
+
+def test_the_cell_energy_is_drawn_per_incident_energy_on_logarithmic_axes(figures, tmp_path):
+    out = tmp_path / "plots"
+    _, edges, geant4 = cell_energy_file(tmp_path, "geant4", "Geant4", 1.0, 1)
+    cell_energy_file(tmp_path, "model", "Model", 1.0, 2, shift=0.05)
+    observables = {"cell_energy": {"energies": [10, 50]}, "occupancy": {"energies": [50]}}
+    drawn = plot.draw(str(tmp_path), str(out), "", ["png"], observables)
+    assert [s.name for s in drawn] == ["geant4", "model"]
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        ["cell_energy_10GeV__single_photon.png", "cell_energy_50GeV__single_photon.png",
+         "occupancy_50GeV__single_photon.png", "metrics.csv", "fits.csv"])
+    with open(str(out / "metrics.csv"), newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    # The spectra together, the cell energy after the occupancy (as drawn)
+    assert [(r["observable"], r["profile"], r["metric"]) for r in rows] == [
+        ("occupancy", "50GeV", "JS"), ("occupancy", "50GeV", "W1"),
+        ("cell_energy", "10GeV", "JS"), ("cell_energy", "10GeV", "W1"),
+        ("cell_energy", "50GeV", "JS"), ("cell_energy", "50GeV", "W1")]
+
+    figure = figures[1]  # (the occupancy's first)
+    top, bottom = figure.axes
+    assert top.get_xscale() == bottom.get_xscale() == "log" and top.get_yscale() == "log"
+    assert bottom.get_xlabel() == r"Cell energy $E_\mathrm{cell}$ [GeV]"
+    assert top.get_ylabel() == "Mean cells per event per decade"
+    # The mean cells per event in each bin, per decade, without the bins every
+    # simulator has empty (below the 3 MeV threshold, say)
+    filled = np.flatnonzero(geant4[0] > 0)
+    kept = slice(filled[0], filled[-1] + 1)
+    assert top.get_xlim()[0] == pytest.approx(edges[filled[0]]) and edges[filled[0]] > 2e-3
+    steps = drawn_steps(top)
+    np.testing.assert_allclose(steps[0], np.where(geant4[0][kept] > 0, geant4[0][kept], np.nan)
+                               / np.diff(np.log10(edges))[kept])
+    # The metric compares the cells in the bins; the Wasserstein distance is in
+    # decades: the model's are 0.05 decades higher
+    # (metrics.csv has 6 significant figures)
+    model = drawn[1].profile("cell_energy", "single_photon", "cells", [0])[1]
+    assert float(rows[2]["value"]) == pytest.approx(plot.jensen_shannon(geant4[0], model),
+                                                    rel=1e-5)
+    assert float(rows[3]["value"]) == pytest.approx(0.05, rel=0.2)
+    (note,) = [text.get_text() for text in top.texts]
+    assert note == "single_photon, 10 GeV\n200 events (Geant4)"
+
+
+def test_cell_energy_figures_are_of_the_files_at_each_energy(tmp_path, capsys):
+    path, _, sums = cell_energy_file(tmp_path, "model", "Model", 1.0, 3,
+                                     energies=(50.0, 10.0, 50.0))
+    model = plot.Simulator(path)
+    assert plot.file_energies(model, "single_photon") == [
+        (pytest.approx(10.0), [1]), (pytest.approx(50.0), [0, 2])]
+    # The profile of the two files at 50 GeV
+    _, mean, _, n = model.profile("cell_energy", "single_photon", "cells", [0, 2])
+    assert n == 400
+    np.testing.assert_allclose(mean, (sums[0] + sums[2]) / 2)
+    assert plot.profile_figures("cell_energy", "single_photon", "cells", model,
+                                {"energies": [50, 100]}) == [("50GeV", [0, 2])]
+    assert plot.profile_figures("radial_profile", "single_photon", "r30", model, {}) == [
+        ("r30", None)]
+    # Alone, with nothing to compare to: no metrics, and no figure at 100 GeV
+    assert plot.cell_energy_figures("cell_energy", "single_photon", "cells", [model], None,
+                                    {"energies": [50, 100]}, str(tmp_path), "", ["png"]) == []
+    assert os.path.isfile(str(tmp_path / "cell_energy_50GeV__single_photon.png"))
+    assert "model of single_photon has no files at 100 GeV, so there's no figure of it" \
+        in capsys.readouterr().err

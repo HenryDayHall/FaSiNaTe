@@ -93,6 +93,13 @@ scenarios:
 observables:
   longitudinal_profile:
     cell_id_encoding: "{encoding}"
+  # (the spectra at every energy measured, 20 and 80 GeV)
+  occupancy:
+    energies: null
+  deposited_energy:
+    energies: null
+  cell_energy:
+    energies: null
 published:
   enabled: false
 """

@@ -13,7 +13,10 @@
 # distributions of the residuals, reconstructed - true, of theta and phi of
 # the showers' axes, from the PCA of all their hits in the bounding box and of
 # the most energetic 4% of those, binned as observables.intrinsic_angle says
-# (max_residual, n_bins).
+# (max_residual, n_bins). The spectra of the showers' hits give, at each
+# incident energy in their energies, the distributions of the number of cells
+# a shower occupies (occupancy), of the total energy of its hits
+# (deposited_energy) and of the cells' energies (cell_energy).
 #
 # Usage: ./plot_observables.sh [options] [SIMULATOR ...]
 #
@@ -46,8 +49,9 @@
 #   -h, --help         show this help
 #
 # Each figure is <observable>_<profile>__<scenario>.<format>, e.g.
-# radial_profile_r100__single_photon.pdf, energy_resolution__single_photon.pdf
-# or intrinsic_angle_theta_top4__single_photon.pdf;
+# radial_profile_r100__single_photon.pdf, energy_resolution__single_photon.pdf,
+# intrinsic_angle_theta_top4__single_photon.pdf or
+# occupancy_50GeV__single_photon.pdf;
 # the metrics go to metrics.csv next to them, and the fitted parameters of the
 # energy figures to fits.csv. A model that is the closure test of another
 # (closure in models/<model>.yaml: the same model through another DDML

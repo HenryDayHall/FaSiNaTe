@@ -9,7 +9,8 @@ _AIDA.root and _PfoAnalysis.root: the REC file a real EDM4hep-style ROOT file
 simulation, made-up ECAL barrel hits around each incident photon's line of
 flight, a little wider for the models than for Geant4 and more energetic
 nearer it (so that the most energetic hits lie along it, as in a shower's
-core), and made-up PandoraPFOs: the photon, its energy smeared a little more
+core), more of them the more energetic the photon and a few fewer for the
+models (so that the cells the showers occupy differ), and made-up PandoraPFOs: the photon, its energy smeared a little more
 for the models, and in some events a small neutral hadron split off it, so the
 observables have something to measure and compare. Of an event of two photons
 (a di-photon scenario's), the PandoraPFOs are the two photons once they are
@@ -83,6 +84,10 @@ rng = np.random.default_rng(zlib.crc32(os.path.basename(options["inputFiles"]).e
 # The reconstructed particles' own random numbers, so the hits are as before
 pfo_rng = np.random.default_rng(zlib.crc32(os.path.basename(options["inputFiles"]).encode()
                                            + b" PFOs"))
+# Which of a shower's hits it keeps: its own random numbers, so the hits drawn
+# are as before
+hit_rng = np.random.default_rng(zlib.crc32(os.path.basename(options["inputFiles"]).encode()
+                                           + b" hits"))
 # The photon's reconstructed energy: this fraction of its energy, smeared by
 # stochastic/sqrt(E) (+) 1%
 scale, stochastic = (0.98, 0.17) if geant4 else (0.975, 0.19)
@@ -113,7 +118,11 @@ def shower(particle):
                                       + np.sin(angle)[:, None] * other))
     core = np.exp(-radius / spread)
     energies = 0.01 * energy * core / core.sum() * rng.uniform(0.5, 1.5, N_HITS)
-    return energies, [int(layer) << LAYER_OFFSET for layer in layers], positions
+    # The cells it occupies: most of these, more the more energetic it is, and
+    # a few fewer for the models
+    kept = hit_rng.random(N_HITS) < min(0.95, 0.6 + 0.004 * energy) * (1.0 if geant4 else 0.92)
+    return (energies[kept], [int(layer) << LAYER_OFFSET for layer in layers[kept]],
+            positions[kept])
 
 
 def smeared(energy):

@@ -12,7 +12,7 @@ import pytest
 
 from ddml_bench import floors, plot
 from test_plot import (angle_simulator, di_photon_sample, energy_sample, pi0_simulator,
-                       residual_sample, simulators)
+                       residual_sample, simulators, spectra_sample)
 
 SCENARIO = "single_photon"
 
@@ -231,6 +231,16 @@ def test_the_metrics_are_those_of_the_figures(figures, tmp_path):
                                        if key[1] in ("JS", plot.WASSERSTEIN)))
     assert len(found) == 8
 
+    # The spectra's, at each incident energy drawn
+    first = angle_simulator("geant4", "Geant4", "#8c8c8c", "-", spectra_sample(1.0, 1, n=500))
+    second = angle_simulator("model", "Model", "#e66100", "--", spectra_sample(1.02, 2, n=500))
+    for observable in ("occupancy", "deposited_energy"):
+        settings = {"energies": [10, 50], "n_bins": 25}
+        results, _ = plot.spectrum_figures(observable, SCENARIO, [first, second], first,
+                                           settings, str(tmp_path), "", ["png"])
+        found = floors.spectrum_metrics(observable, SCENARIO, first, second, settings)
+        assert found == pytest.approx(rows(results)) and len(found) == 4
+
 
 def test_a_metric_is_projected_to_the_full_samples_size():
     # A divergence: less its floor here, plus the floor there
@@ -271,3 +281,73 @@ def test_a_samples_label_says_its_events_of_each_input():
     for wrong in (["a:x"], ["a:0"], [":5"], ["a:5", "a:6"]):
         with pytest.raises(ValueError):
             plot.parse_samples(wrong)
+
+
+def spectra(files, events, rng, energies, folder="geant4", seed=None):
+    """The occupancy of each event of files of events each, the first at
+    the first energy and so on, and the files' record."""
+    data = angles(files, events, rng, folder, seed=seed)
+    true = np.repeat(np.asarray(energies, dtype=float), events)
+    data.update({"occupancy__%s__cells" % SCENARIO: rng.poisson(40 * true ** 0.8),
+                 "occupancy__%s__true" % SCENARIO: true,
+                 "occupancy__%s__settings" % SCENARIO: np.array("{}")})
+    return data
+
+
+def test_the_spectra_have_floors_at_each_incident_energy_drawn():
+    rng = np.random.default_rng(13)
+    reference = measured("geant4", spectra(2, 400, rng, (10, 50)))
+    second = measured("geant4_2", spectra(2, 400, rng, (10, 50), "geant4_2", seed=1000000))
+    observables = {"occupancy": {"energies": [10, 50, 100]}, "intrinsic_angle": {}}
+    # All of its events: what it measures itself, every time
+    found = floors.floors(reference, {SCENARIO: [400, 400]}, observables, second=second)
+    measured_ = floors.spectrum_metrics("occupancy", SCENARIO, reference, second,
+                                        observables["occupancy"])
+    assert sorted(measured_) == [("10GeV", "JS"), ("10GeV", plot.WASSERSTEIN),
+                                 ("50GeV", "JS"), ("50GeV", plot.WASSERSTEIN)]
+    for (figure, metric), value in measured_.items():
+        floor, spread = found[("occupancy", SCENARIO, figure, metric)]
+        assert floor == pytest.approx(value) and spread == pytest.approx(0, abs=1e-12)
+    # Fewer, of the same inputs: a floor above it
+    fewer = floors.floors(reference, {SCENARIO: [40, 40]}, observables, second=second)
+    for figure in ("10GeV", "50GeV"):
+        assert fewer[("occupancy", SCENARIO, figure, "JS")][0] > \
+            found[("occupancy", SCENARIO, figure, "JS")][0]
+
+
+def test_the_cell_energys_floors_are_of_the_files_at_each_energy():
+    """Of each incident energy drawn, its files' sums drawn: a figure each,
+    named by the energy, and the Wasserstein distance in decades."""
+    rng = np.random.default_rng(17)
+    events = np.array([2000, 2000, 2000])
+    edges = np.geomspace(1e-3, 10, 41)
+    shape = np.exp(-0.5 * ((np.arange(40) - 15) / 5.0) ** 2)
+    data = {"%s__n_events" % SCENARIO: events,
+            "%s__true_energy" % SCENARIO: np.array([10.0, 50.0, 10.0])}
+    sums, squares = [], []
+    for n, scale in zip(events, (5.0, 50.0, 5.0)):
+        # each event's cells in each bin, Poisson about its mean
+        cells = rng.poisson(scale * shape, (n, len(shape))).astype(float)
+        sums.append(cells.sum(axis=0))
+        squares.append((cells ** 2).sum(axis=0))
+    key = "cell_energy__%s__cells" % SCENARIO
+    data.update({key + "__sum": np.array(sums), key + "__sum_sq": np.array(squares),
+                 key + "__edges": edges, key + "__settings": np.array("{}")})
+    reference = measured("geant4", data)
+    observables = {"cell_energy": {"energies": [10, 50]}}
+    small = floors.floors(reference, {SCENARIO: [200, 200, 200]}, observables)
+    full = floors.floors(reference, {SCENARIO: list(events)}, observables)
+    assert sorted(key[2:] for key in small) == [("10GeV", "JS"), ("10GeV", plot.WASSERSTEIN),
+                                                ("50GeV", "JS"), ("50GeV", plot.WASSERSTEIN)]
+    for figure in ("10GeV", "50GeV"):
+        floor, _ = small[("cell_energy", SCENARIO, figure, "JS")]
+        own, _ = full[("cell_energy", SCENARIO, figure, "JS")]
+        assert 0 < own < floor
+    # The 10 GeV figure is of two files of few cells, the 50 GeV one of one
+    # of many: their floors are those of their cells
+    ten, fifty = (small[("cell_energy", SCENARIO, figure, "JS")][0]
+                  for figure in ("10GeV", "50GeV"))
+    assert ten / fifty == pytest.approx(50 * 1 / (5 * 2), rel=0.3)
+    # (in decades: a fraction of a bin, 0.1 decades)
+    w1, _ = small[("cell_energy", SCENARIO, "50GeV", plot.WASSERSTEIN)]
+    assert 0 < w1 < 0.05

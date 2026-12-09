@@ -80,7 +80,9 @@ def test_pipeline_runs_every_stage(bench):
         ("longitudinal_profile", "layers"), ("energy", "linearity"), ("energy", "resolution"),
         ("intrinsic_angle", "theta_all"), ("intrinsic_angle", "phi_all"),
         ("intrinsic_angle", "theta_top4"), ("intrinsic_angle", "phi_top4"),
-        ("photon_separation", "20GeV")}
+        ("photon_separation", "20GeV")} | {
+        (observable, energy) for observable in ("occupancy", "deposited_energy", "cell_energy")
+        for energy in ("20GeV", "80GeV")}
     assert all(float(row["value"]) > 0 for row in rows)
     # Each distribution's Wasserstein distance as well as its metric, and each
     # energy figure's chi^2

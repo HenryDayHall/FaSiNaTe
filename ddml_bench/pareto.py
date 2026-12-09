@@ -117,17 +117,28 @@ VERSIONS = (
 DISTANCE_NAMES = {"JS": "JS distance", plot.WASSERSTEIN: "Wasserstein distance",
                   plot.CHI2: r"$\chi^2$"}
 # The markers of a scenario's metrics, in the order of its figures in
-# metrics.csv, as different from each other as can be
-METRIC_MARKERS = ("s", "^", "D", "P", "X", "v", "p", "h", "*", "<", ">", "d")
+# metrics.csv, as different from each other as can be, and enough for the 18
+# of single_photon: after matplotlib's own, stars of 4, 6, 3 and 8 points
+# ((points, 1, angle)), which can be filled or hollow as the others are
+STARS = ((4, 1, 0), (6, 1, 0), (3, 1, 0), (8, 1, 0), (4, 1, 45))
+METRIC_MARKERS = ("s", "^", "D", "P", "X", "v", "p", "h", "*", "<", ">", "d", "o") + STARS
 MARKER_SIZE = 7.0
 # Markers that look small at the same size, made bigger to look the same
-MARKER_SCALE = {"*": 1.5, "p": 1.15, "h": 1.15, "P": 1.05, "X": 1.05}
+MARKER_SCALE = dict([("*", 1.5), ("p", 1.15), ("h", 1.15), ("P", 1.05), ("X", 1.05)]
+                    + [(star, 1.4) for star in STARS])
 # How far apart, in points, a simulator's metrics are drawn about its time,
 # so that its points and their error bars don't hide each other (the time is
 # the same for all of them)
 DODGE = 3.5
 # The figures are wider than plot.py's, for the legend beside the axes
 FIGURE_SIZE = (7.6, 4.8)
+# Taller where the legend beside the axes needs it, so that the note below it
+# stays clear (with the 18 metrics of single_photon): the heights (inches) of a
+# row of the legend and of a line of the note, and of the axes' margins, the
+# legend's padding and a gap between the two
+LEGEND_ROW = 0.175
+NOTE_LINE = 0.14
+LEGEND_MARGINS = 1.15
 # The timing table's rows of a scenario over all its inputs: "all", or of each
 # number of events timed, where there are several, all_t<N>
 ALL_INPUTS = re.compile(r"^all(_t\d+)?$")
@@ -612,6 +623,9 @@ def plot_fronts(figure, ylim, out, suffix, formats):
         note += "\ndashed: a sample's scatter"
     ax.text(1.02, 0.0, note, transform=ax.transAxes, fontsize=8, color=plot.MUTED,
             va="bottom", ha="left")
+    height = LEGEND_ROW * len(entries) + NOTE_LINE * (note.count("\n") + 1) + LEGEND_MARGINS
+    if height > FIGURE_SIZE[1]:
+        fig.set_size_inches(FIGURE_SIZE[0], height)
     figure_name = "%s_%s" % (NAME, name)
     if plot.collector is not None:
         plot.collector.context(figure_name, figure["scenario"])

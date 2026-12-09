@@ -18,11 +18,13 @@ metric of the observable in the configuration (jensen_shannon: the
 Jensen-Shannon divergence, natural logarithm, of the fractions of the energy in
 the bins; l1: the mean absolute difference). metrics.csv also has each model's
 Wasserstein distance from Geant4 (W1, wasserstein()) of each distribution
-drawn (the profiles, the intrinsic angles, the separation and the pi0s, in the
-same bins as the metric), in the units of the bins. The figures that aren't of
-distributions, the energy figures and the pi0 categories, instead have each
-model's chi^2 from Geant4 (chi2, chi_squared()) over their points, with the
-uncertainties drawn, which their legends give too, as chi^2/ndf.
+drawn (the profiles, the intrinsic angles, the separation, the pi0s and the
+spectra, in the same bins as the metric), in the units of the bins (of the
+cell energy, whose bins are even in its logarithm, in decades of it). The
+figures that aren't of distributions, the energy figures and the pi0
+categories, instead have each model's chi^2 from Geant4 (chi2, chi_squared())
+over their points, with the uncertainties drawn, which their legends give too,
+as chi^2/ndf.
 
 The reconstructed energy of each event (the observable energy) gives two
 figures, the energy linearity and resolution of the benchmark paper. The events
@@ -60,6 +62,20 @@ its band the spread over the seeds (separation_points()). The metric compares
 the number of reconstructed photons in each bin, seed by seed, and gives the
 mean over the seeds with their spread as its uncertainty (seed_metric()).
 
+The spectra of the showers' hits give a figure for each incident energy in the
+observable's energies (10, 50 and 100 GeV by default; null for every energy
+measured), named <observable>_<E>GeV__<scenario>: the number of cells each
+shower occupies (the observable occupancy) and the total energy of its hits
+(deposited_energy), each as the fraction of the showers per cell or per GeV in
+n_bins bins across Geant4's values at that energy (spectrum_edges()), and the
+energies of the cells (cell_energy, a profile of each file, of the files at
+that energy), as the mean number of cells per event per decade of their
+energy, on logarithmic axes. Each is drawn as the profiles are, Geant4 filled,
+the models as lines and their relative deviations below, and compared by the
+Jensen-Shannon divergence of the bins (of the cell energy, of the numbers of
+cells in them) and the Wasserstein distance, in cells, GeV, or decades of the
+cell energy. The energies and the bins of the occupancy and the deposited
+energy only change the figures, so changing them needs no measuring again.
 
 A model that is the closure test of another (closure in models/<model>.yaml:
 the same model, e.g. the same weights through another of DDML's inference
@@ -126,7 +142,9 @@ observable, profile and scenario, named <observable>_<profile>__<scenario>.<form
 (energy_linearity__<scenario> and energy_resolution__<scenario> for the
 energy, intrinsic_angle_<angle>_<hits>__<scenario> for the intrinsic angles,
 e.g. intrinsic_angle_theta_top4__single_photon,
-photon_separation_<E>GeV__<scenario> for the separation, and pi0_mass__<scenario>,
+photon_separation_<E>GeV__<scenario> for the separation,
+occupancy_<E>GeV__<scenario>, deposited_energy_<E>GeV__<scenario> and
+cell_energy_<E>GeV__<scenario> for the spectra, and pi0_mass__<scenario>,
 pi0_energy__<scenario>, pi0_theta__<scenario>, pi0_phi__<scenario> and
 pi0_categories__<scenario> for the pi0s), with the metrics in
 metrics.csv (and their uncertainties, for those that have one, and the columns
@@ -165,7 +183,13 @@ STYLES = {
     "longitudinal_profile": ("ECAL layer", False),
     "intrinsic_angle": ("Reconstructed \u2212 true [\u00b0]", False),
     "photon_separation": ("Separation on the ECAL face [mm]", False),
+    "occupancy": (r"Occupied cells $N_\mathrm{cells}$", False),
+    "deposited_energy": (r"Deposited energy $E_\mathrm{dep}$ [GeV]", False),
+    "cell_energy": (r"Cell energy $E_\mathrm{cell}$ [GeV]", True),
 }
+# The kinds of observable drawn on a logarithmic x axis, whose bins are even
+# in the logarithm: their Wasserstein distance is in decades (distance_edges())
+LOG_X = ("cell_energy",)
 PER_BIN = "Mean energy per event [GeV]"
 
 
@@ -183,15 +207,35 @@ def bin_widths(edges):
     return np.diff(np.asarray(edges, dtype=float))
 
 
+def decade_widths(edges):
+    """The width of each bin in decades, of bins even in the logarithm."""
+    import numpy as np
+    return np.diff(np.log10(np.asarray(edges, dtype=float)))
+
+
+def distance_edges(observable, edges):
+    """The bin edges the Wasserstein distance of an observable is measured on:
+    the edges, or of those drawn on a logarithmic axis (LOG_X), their
+    logarithms, so that it is in decades."""
+    import numpy as np
+    edges = np.asarray(edges, dtype=float)
+    return np.log10(edges) if observable in LOG_X else edges
+
+
 # The kinds of observable drawn as densities: what each bin's energy is divided
 # by (from the bin edges), and the y axis label then. The rings of a radial
 # profile grow with the radius (as 2 pi r dr), so the energy in each is divided
 # by its area, giving the energy per unit area transverse to the shower axis.
 # The residuals of the intrinsic angles, fractions of the showers in each bin,
-# are divided by the bins' widths. The other kinds are drawn per bin.
+# are divided by the bins' widths, as are the fractions of the showers in each
+# bin of the spectra; the cells in each bin of the cell energy by its width in
+# decades. The other kinds are drawn per bin.
 DENSITIES = {
     "radial_profile": (ring_areas, "Mean energy density per event [GeV/mm$^2$]"),
     "intrinsic_angle": (bin_widths, "Fraction of showers per degree"),
+    "occupancy": (bin_widths, "Fraction of showers per cell"),
+    "deposited_energy": (bin_widths, "Fraction of showers per GeV"),
+    "cell_energy": (decade_widths, "Mean cells per event per decade"),
 }
 
 
@@ -328,13 +372,15 @@ class Simulator:
                 found.append(tuple(parts[:3]))
         return found
 
-    def profile(self, observable, scenario, profile):
-        """Bin edges, mean energy per event per bin, its uncertainty, and the events."""
+    def profile(self, observable, scenario, profile, files=None):
+        """Bin edges, mean energy per event per bin, its uncertainty, and the
+        events; of the files of the scenario with these indices, or of all."""
         import numpy as np
         key = SEP.join((observable, scenario, profile))
-        n = float(self.data[SEP.join((scenario, "n_events"))].sum())
-        total = self.data[key + SEP + "sum"].sum(axis=0)
-        total_sq = self.data[key + SEP + "sum_sq"].sum(axis=0)
+        chosen = slice(None) if files is None else np.asarray(files, dtype=np.int64)
+        n = float(self.data[SEP.join((scenario, "n_events"))][chosen].sum())
+        total = self.data[key + SEP + "sum"][chosen].sum(axis=0)
+        total_sq = self.data[key + SEP + "sum_sq"][chosen].sum(axis=0)
         if n == 0:
             return self.data[key + SEP + "edges"], None, None, 0
         mean = total / n
@@ -417,7 +463,8 @@ WASSERSTEIN = "W1"
 # The units of each kind of observable's bins, which its Wasserstein distance
 # is in (of the pi0s, of each figure)
 UNITS = {"radial_profile": "mm", "longitudinal_profile": "layers", "intrinsic_angle": "°",
-         "photon_separation": "mm"}
+         "photon_separation": "mm", "occupancy": "cells", "deposited_energy": "GeV",
+         "cell_energy": "decades"}
 PI0_UNITS = dict((figure, "°" if unit == "degrees" else unit)
                  for figure, unit in measure.PI0_UNITS.items())
 
@@ -601,7 +648,8 @@ def plot_profile(observable, scenario, profile, curves, reference, metric_name, 
                 label = "%s (%s)" % (label, given)
         if ref is not None and metric_name is not None:
             # (of the energy per bin too, as the metric)
-            distances.append((simulator, WASSERSTEIN, wasserstein(ref[2][keep], mean, edges)))
+            distances.append((simulator, WASSERSTEIN, wasserstein(
+                ref[2][keep], mean, distance_edges(observable, edges))))
         mean, err = mean / scale, err / scale
         line = top.stairs(drawable(mean, log_y), edges, color=simulator.color,
                           linestyle=simulator.linestyle, linewidth=1.6, label=label,
@@ -661,6 +709,8 @@ def plot_profile(observable, scenario, profile, curves, reference, metric_name, 
     else:
         top.set_xlabel(xlabel, color=INK)
 
+    if observable in LOG_X:
+        top.set_xscale("log")  # (and the deviations' axes, which share it)
     top.set_xlim(edges[0], edges[-1])
     finish(fig, axes, out_base, formats)
     return results + distances
@@ -1917,6 +1967,305 @@ def pi0_figures(observable, scenario, simulators, reference, settings, out, suff
     return results, []
 
 
+# ---------------------------------------------------------------------------
+# The spectra of the showers' hits, at each incident energy drawn: the number
+# of cells each shower occupies and the total energy of its hits (the
+# observables occupancy and deposited_energy, stored per event), and the
+# energies of the cells (cell_energy, a profile of each file)
+# (ddml_bench/measure.py)
+
+# Of each spectrum stored per event: the item drawn of each event, and whether
+# its values are whole numbers (so that each bin holds as many of them)
+SPECTRA = {"occupancy": ("cells", True), "deposited_energy": ("total", False)}
+# The bins of a spectrum at an energy span Geant4's values there, but for this
+# fraction of them at either end, with this fraction of that span more on
+# either side
+SPECTRUM_TAIL = 1e-3
+SPECTRUM_MARGIN = 0.1
+
+
+def spectrum_settings(observable, settings):
+    """(the incident energies drawn, or None for every one; the number of bins)
+    of a spectrum, by its settings (their defaults where they are wrong, said)."""
+    energies, n_bins = list(measure.SPECTRUM_ENERGIES), measure.SPECTRUM_BINS
+    try:
+        energies = measure.drawn_energies(observable, settings or {})
+    except measure.ObservableError as error:
+        say("%s, so it is drawn at %s GeV" % (error, ", ".join("%g" % e for e in energies)))
+    if observable in SPECTRA:
+        try:
+            n_bins = measure.spectrum_bins(observable, settings or {})
+        except measure.ObservableError as error:
+            say("%s, so it is drawn in %d bins" % (error, n_bins))
+    return energies, n_bins
+
+
+def fixed_energies(true):
+    """([(energy, the indices of its events)] of the events at fixed incident
+    energies (their mean, GeV), from the lowest, and [the sets of events
+    whose energies spread by more than SAME_ENERGY, in words]: same_energies()."""
+    import numpy as np
+    true = np.asarray(true, dtype=float)
+    groups, spread = [], []
+    for index in same_energies(true) if true.size else []:
+        energy = float(true[index].mean())
+        if true[index].max() - true[index].min() > SAME_ENERGY * abs(energy):
+            spread.append("%.4g to %.4g" % (true[index].min(), true[index].max()))
+        else:
+            groups.append((energy, index))
+    return groups, spread
+
+
+def at_energy(groups, energy):
+    """What groups, [(energy, anything)], have at the energy, within
+    SAME_ENERGY of it; None if nothing."""
+    return next((item for e, item in groups if abs(e - energy) <= SAME_ENERGY * abs(energy)),
+                None)
+
+
+def chosen_energies(groups, energies):
+    """([(energy, anything)] of groups at the energies drawn (None: all of
+    them), from the lowest, [the energies drawn that groups hasn't])."""
+    if energies is None:
+        return sorted(groups, key=lambda group: group[0]), []
+    chosen, missing = [], []
+    for energy in energies:
+        found = next((group for group in groups
+                      if abs(group[0] - energy) <= SAME_ENERGY * abs(energy)), None)
+        if found is None:
+            missing.append(energy)
+        elif not any(found is group for group in chosen):  # (two energies asked, one found)
+            chosen.append(found)
+    return sorted(chosen, key=lambda group: group[0]), missing
+
+
+def spectrum_edges(values, n_bins, whole=False):
+    """The bins of a spectrum at one energy, from the reference's values
+    there: n_bins of them across its values but for the lowest and highest
+    SPECTRUM_TAIL of them, with SPECTRUM_MARGIN of that span more on either
+    side (none below 0); of whole numbers (whole), bins of a whole width,
+    their edges halfway between two, as few as that takes (at most n_bins).
+    None without values."""
+    import numpy as np
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    if not values.size:
+        return None
+    low, high = (float(v) for v in np.quantile(values, [SPECTRUM_TAIL, 1 - SPECTRUM_TAIL]))
+    margin = SPECTRUM_MARGIN * (high - low)
+    low, high = max(low - margin, 0.0), high + margin
+    if whole:
+        low, high = np.floor(low), np.ceil(high)
+        count = high - low + 1  # the whole numbers in the bins
+        width = max(1, int(np.ceil(count / n_bins)))
+        return low - 0.5 + width * np.arange(int(np.ceil(count / width)) + 1)
+    if not high > low:
+        spread = max(abs(low) * 1e-3, 1e-9)
+        low, high = low - spread, high + spread
+    return np.linspace(low, high, n_bins + 1)
+
+
+def spectrum_values(simulator, observable, scenario):
+    """(of each event of a spectrum stored per event, the value drawn, and its
+    incident energy, GeV)."""
+    import numpy as np
+    stored = simulator.stored(observable, scenario)
+    return (np.asarray(stored[SPECTRA[observable][0]], dtype=float),
+            np.asarray(stored["true"], dtype=float))
+
+
+def spectrum_entries(observable, scenario, simulators, reference, settings, messages=None):
+    """The histograms of a spectrum stored per event (SPECTRA) of the
+    simulators, at each incident energy drawn of the reference's events (or,
+    without it, of the first simulator's): [(energy, bin edges, [(simulator,
+    residual_histogram() of its values at that energy)])], the bins from the
+    reference's values there (spectrum_edges()). What is left out, and why,
+    goes to messages, if given."""
+    energies, n_bins = spectrum_settings(observable, settings)
+    whole = SPECTRA[observable][1]
+    say_ = messages.append if messages is not None else (lambda message: None)
+    measured = []
+    for simulator in simulators:
+        values, true = spectrum_values(simulator, observable, scenario)
+        groups, spread = fixed_energies(true)
+        if spread:
+            say_("%s, %s: %d set(s) of events whose incident energies differ by more than %g%% "
+                 "(%s GeV) are left out: the spectra need inputs at fixed energies" % (
+                     simulator.name, scenario, len(spread), 100 * SAME_ENERGY, _some(spread)))
+        measured.append((simulator, values, groups))
+    shown = next((m for m in measured if m[0] is reference), measured[0] if measured else None)
+    if shown is None:
+        return []
+    picked, missing = chosen_energies(shown[2], energies)
+    if missing:
+        say_("%s of %s has no events at %s GeV, so there's no figure of %s" % (
+            shown[0].name, scenario, ", ".join("%g" % e for e in missing),
+            "it" if len(missing) == 1 else "them"))
+    found = []
+    for energy, _ in picked:
+        at = []
+        for simulator, values, groups in measured:
+            index = at_energy(groups, energy)
+            if index is None:
+                say_("%s has no events of %s at %g GeV, so it isn't in its %s figure"
+                     % (simulator.name, scenario, energy, observable))
+                continue
+            at.append((simulator, values[index]))
+        # (the simulator whose energies are drawn has every one of them)
+        edges = spectrum_edges(next(v for s, v in at if s is shown[0]), n_bins, whole)
+        if edges is None:
+            continue
+        found.append((energy, edges, [(simulator, residual_histogram(values, edges))
+                                      for simulator, values in at]))
+    return found
+
+
+def spectrum_figures(observable, scenario, simulators, reference, settings, out, suffix,
+                     formats):
+    """The figures of a spectrum stored per event (the occupancy, or the
+    deposited energy) of a scenario, one per incident energy drawn
+    (measure.drawn_energies(): the settings' energies, or every energy for
+    null), <observable>_<E>GeV__<scenario>: the distribution of its value at
+    that energy, the fraction of the showers per cell or per GeV, in n_bins
+    bins across Geant4's values there (spectrum_entries()), drawn as the
+    profiles are. Showers outside the bins still count among all of them,
+    and the share of Geant4's outside is noted. Returns ([(simulator, figure,
+    metric, value)], []): of each figure, each model's metric, then its
+    Wasserstein distance."""
+    messages = []
+    entries = spectrum_entries(observable, scenario, simulators, reference, settings or {},
+                               messages)
+    for message in messages:
+        say(message)
+    metric_name = metric_of(observable, settings)
+    results = []
+    for energy, edges, histograms in entries:
+        profile = energy_name(energy)
+        curves, outside = [], []
+        for simulator, histogram in histograms:
+            if histogram is None:
+                continue
+            fractions, errors, n, beyond = histogram
+            curves.append((simulator, edges, fractions, errors, n))
+            outside.append(beyond)
+        if not curves:
+            continue
+        # The text in the corner is of Geant4, if it is there
+        ref = reference if any(c[0] is reference for c in curves) else None
+        shown = next((i for i, c in enumerate(curves) if c[0] is ref), 0)
+        note = "%s, %s GeV\n%d showers%s" % (scenario, profile[:-len("GeV")], curves[shown][4],
+                                            " (%s)" % ref.label if ref is not None else "")
+        if outside[shown] > 0:
+            note += "\n%.2g%% outside the bins" % (100 * outside[shown])
+        base = figure_base(out, observable, profile, scenario, suffix)
+        figure_results = plot_profile(observable, scenario, profile, curves, ref, metric_name,
+                                      base, formats, note=note, trim=False, room=True)
+        results += [(simulator, profile, short, value)
+                    for simulator, short, value in figure_results]
+        say("%s: %s" % (", ".join(c[0].label for c in curves),
+                        ", ".join("%s.%s" % (os.path.basename(base), f) for f in formats)))
+    return results, []
+
+
+def file_energies(simulator, scenario):
+    """[(energy, [the indices of its files])] of a simulator's files of a
+    scenario at each incident energy, from the lowest: their mean incident
+    energies (<scenario>__true_energy), those within SAME_ENERGY of each
+    other together."""
+    import numpy as np
+    means = np.asarray(simulator.data.get(SEP.join((scenario, "true_energy")), []), dtype=float)
+    found = np.flatnonzero(np.isfinite(means))
+    groups = []
+    for index in same_energies(means[found]) if found.size else []:
+        groups.append((float(means[found[index]].mean()), sorted(int(i) for i in found[index])))
+    return groups
+
+
+def cell_energy_files(observable, scenario, simulator, settings):
+    """([(energy, [the indices of its files])] of a simulator's files of a
+    scenario at the incident energies drawn of the cell energy, from the
+    lowest, [the energies drawn it hasn't files of])."""
+    energies, _ = spectrum_settings(observable, settings)
+    return chosen_energies(file_energies(simulator, scenario), energies)
+
+
+def cell_energy_figures(observable, scenario, profile, simulators, reference, settings, out,
+                        suffix, formats):
+    """The figures of the cell energy (measure.KINDS: a profile of each file,
+    the number of hits in bins of their energy) of a scenario, one per
+    incident energy drawn (the settings' energies, or every energy for null),
+    cell_energy_<E>GeV__<scenario>: of each simulator, the files at that
+    energy (by their mean incident energy, file_energies()), the mean number
+    of cells per event in each bin of their energy, per decade, drawn as the
+    profiles are, on logarithmic axes, without the bins every simulator has
+    empty. The metric compares the numbers of cells in the bins, and the
+    Wasserstein distance is in decades. Returns [(simulator, figure, metric,
+    value)]."""
+    import numpy as np
+    shown = reference if reference in simulators else (simulators[0] if simulators else None)
+    if shown is None:
+        return []
+    picked, missing = cell_energy_files(observable, scenario, shown, settings or {})
+    if missing:
+        say("%s of %s has no files at %s GeV, so there's no figure of %s" % (
+            shown.name, scenario, ", ".join("%g" % e for e in missing),
+            "it" if len(missing) == 1 else "them"))
+    metric_name = metric_of(observable, settings)
+    results = []
+    for energy, _ in picked:
+        figure = energy_name(energy)
+        curves, edges = [], None
+        for simulator in simulators:
+            files = at_energy(file_energies(simulator, scenario), energy)
+            if files is None:
+                say("%s has no files of %s at %g GeV, so it isn't in its cell energy figure"
+                    % (simulator.name, scenario, energy))
+                continue
+            e, mean, err, n = simulator.profile(observable, scenario, profile, files)
+            if mean is None:
+                continue
+            if edges is None:
+                edges = e
+            elif len(e) != len(edges) or not np.allclose(e, edges, rtol=1e-9, atol=0):
+                say("%s measured %s with other bins, so it's left out; measure it again"
+                    % (simulator.name, observable))
+                continue
+            curves.append((simulator, e, mean, err, n))
+        if not curves:
+            continue
+        ref = reference if any(c[0] is reference for c in curves) else None
+        n_ref = next((c[4] for c in curves if c[0] is ref), curves[0][4])
+        note = "%s, %s GeV\n%d events%s" % (scenario, figure[:-len("GeV")], n_ref,
+                                           " (%s)" % ref.label if ref is not None else "")
+        base = figure_base(out, observable, figure, scenario, suffix)
+        figure_results = plot_profile(observable, scenario, figure, curves, ref, metric_name,
+                                      base, formats, note=note)
+        results += [(simulator, figure, short, value)
+                    for simulator, short, value in figure_results]
+        say("%s: %s" % (", ".join(c[0].label for c in curves),
+                        ", ".join("%s.%s" % (os.path.basename(base), f) for f in formats)))
+    return results
+
+
+# How the profiles of these observables are drawn, rather than as one figure
+# each: called with the observable, the scenario, the profile, the simulators
+# that measured it, the reference, the observable's settings ({} without), the
+# folder of the figures, the sample's suffix and the formats, each gives
+# [(simulator, figure, metric, value)]
+PROFILE_FIGURES = {"cell_energy": cell_energy_figures}
+
+
+def profile_figures(observable, scenario, profile, simulator, settings):
+    """[(figure, the indices of the files it is of, or None for all)] of the
+    figures of a profile of a simulator, as its metrics name them: the
+    profile itself, of all the files, or of the cell energy, one per
+    incident energy drawn, of the files at it (cell_energy_files())."""
+    if observable not in PROFILE_FIGURES:
+        return [(profile, None)]
+    picked, _ = cell_energy_files(observable, scenario, simulator, settings)
+    return [(energy_name(energy), files) for energy, files in picked]
+
+
 # How the observables stored per event are drawn: each is called with the
 # observable, the scenario, the simulators that measured it, the reference,
 # the observable's settings in the configuration ({} without one), the folder
@@ -1925,7 +2274,8 @@ def pi0_figures(observable, scenario, simulators, reference, settings, out, suff
 # chi^2, degrees of freedom)]); a metric may have its uncertainty after its
 # value
 EVENT_FIGURES = {"energy": energy_figures, "intrinsic_angle": angle_figures,
-                 "photon_separation": separation_figures, "pi0": pi0_figures}
+                 "photon_separation": separation_figures, "pi0": pi0_figures,
+                 "occupancy": spectrum_figures, "deposited_energy": spectrum_figures}
 
 
 # The columns of metrics.csv: of each figure (observable, scenario, profile)
@@ -2117,6 +2467,8 @@ def draw(folder, out, suffix, formats, observables, wanted=(), reference_name=RE
 
     rows, fit_rows = [], []
     for observable, scenario, profile in groups:
+        if observable in PROFILE_FIGURES:
+            continue  # (drawn after the observables stored per event, below)
         relabel(simulators, scenario)
         curves = []
         edges = None
@@ -2173,6 +2525,24 @@ def draw(folder, out, suffix, formats, observables, wanted=(), reference_name=RE
         for simulator, figure, parameter, value, error, chi2, ndf in fits:
             fit_rows.append((observable, scenario, figure, simulator.name, parameter, value,
                              error, chi2, ndf))
+
+    # The profiles drawn otherwise than one figure each: the cell energy, a
+    # figure per incident energy, after the occupancy and the deposited energy
+    for observable, scenario, profile in groups:
+        if observable not in PROFILE_FIGURES:
+            continue
+        relabel(simulators, scenario)
+        if collector is not None:
+            collector.context(observable, scenario)
+        measured = [simulator for simulator in simulators
+                    if (observable, scenario, profile) in simulator.profiles()]
+        for simulator, figure, short, value in PROFILE_FIGURES[observable](
+                observable, scenario, profile, measured,
+                reference if reference in measured else None,
+                observables.get(observable) or {}, out, suffix, formats):
+            rows.append((simulator, {"observable": observable, "scenario": scenario,
+                                     "profile": figure, "simulator": simulator.name,
+                                     "metric": short, "value": value}))
     relabel(simulators, None)
     full = full_floors(rows, reference, second, observables) \
         if any(s.sample for s in simulators) else {}

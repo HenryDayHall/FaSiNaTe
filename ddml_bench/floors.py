@@ -17,8 +17,8 @@ spread:
 
   observables stored per event   with Geant4's second sample (geant4_2: the
   (energy, intrinsic_angle,      same events, simulated with other seeds), as
-  photon_separation, pi0)        many of its events of each file as the sample
-                                 has, drawn without replacement (a pi0's
+  photon_separation, pi0,        many of its events of each file as the sample
+  occupancy, deposited_energy)   has, drawn without replacement (a pi0's
                                  candidates with their event), against
                                  Geant4's full sample as it is; without it,
                                  as many of Geant4's own events, drawn with
@@ -27,19 +27,22 @@ spread:
                                  events for noise too, so is higher where the
                                  inputs drive the metric, as the separation)
   profiles (radial_profile,      stored as each file's sums of the energy in
-  longitudinal_profile)          each bin and of its square: each bin's sum
-                                 over a file's n events drawn as a normal
-                                 number about n times its mean, with n times
-                                 its variance (the files are of one energy
-                                 each, so the spread over the energies isn't
-                                 taken for noise), the bins apart (their
+  longitudinal_profile,          each bin (or of the cell energy, of its hits)
+  cell_energy)                   and of its square: each bin's sum over a
+                                 file's n events drawn as a normal number
+                                 about n times its mean, with n times its
+                                 variance (the files are of one energy each,
+                                 so the spread over the energies isn't taken
+                                 for noise), the bins apart (their
                                  correlations within an event aren't stored),
-                                 of the sample's size and of the reference's
+                                 of the sample's size and of the reference's;
+                                 of the cell energy, of the files at each
+                                 incident energy drawn, a figure each
 
 The metrics are computed as plot.py computes them, with its functions: the
 energy figures' L1 of mu90 and of the resolution at the same energies, the
-residuals' and the good pi0s' distributions, the separation's photons per
-bin, seed by seed. The floors are of the metrics that measure a distance,
+residuals', the good pi0s' and the spectra's distributions, the separation's
+photons per bin, seed by seed. The floors are of the metrics that measure a distance,
 the figures' own (JS, L1) and the Wasserstein distance (W1), not of the
 chi^2, whose uncertainties already take both samples' sizes (it is about its
 degrees of freedom whatever their sizes), nor of the pi0 categories'
@@ -331,9 +334,29 @@ def pi0_metrics(observable, scenario, reference, simulator, settings):
     return found
 
 
+def spectrum_metrics(observable, scenario, reference, simulator, settings):
+    """The metric and W1 of a spectrum stored per event (the occupancy, or
+    the deposited energy) at each incident energy drawn, in the bins of the
+    reference's values there (plot.spectrum_figures())."""
+    short, metric = _metric(observable, settings)
+    found = {}
+    for energy, edges, histograms in plot.spectrum_entries(
+            observable, scenario, [reference, simulator], reference, settings or {}):
+        theirs = next((h for each, h in histograms if each is reference), None)
+        mine = next((h for each, h in histograms if each is simulator), None)
+        if theirs is None or mine is None or reference is simulator:
+            continue
+        profile = plot.energy_name(energy)
+        if metric is not None:
+            found[(profile, short)] = metric(theirs[0], mine[0])
+        found[(profile, plot.WASSERSTEIN)] = plot.wasserstein(theirs[0], mine[0], edges)
+    return found
+
+
 # The metrics of the figures of each observable stored per event
 EVENT_METRICS = {"energy": energy_metrics, "intrinsic_angle": angle_metrics,
-                 "photon_separation": separation_metrics, "pi0": pi0_metrics}
+                 "photon_separation": separation_metrics, "pi0": pi0_metrics,
+                 "occupancy": spectrum_metrics, "deposited_energy": spectrum_metrics}
 
 
 # ---------------------------------------------------------------------------
@@ -341,20 +364,22 @@ EVENT_METRICS = {"energy": energy_metrics, "intrinsic_angle": angle_metrics,
 
 
 def profile_values(reference, observable, scenario, profile, sizes, counts, metric, resamplings,
-                   rng):
+                   rng, files=None):
     """{metric: [value]} of resamplings of one profile (see the module
     docstring): the reference's sizes against counts, each file's sums of
-    each bin drawn as normal numbers."""
+    each bin drawn as normal numbers; of the files with these indices, or of
+    all of them."""
     import numpy as np
     key = SEP.join((observable, scenario, profile))
-    sums = np.asarray(reference.data[key + SEP + "sum"], dtype=float)
-    squares = np.asarray(reference.data[key + SEP + "sum_sq"], dtype=float)
-    edges = reference.data[key + SEP + "edges"]
-    sizes = np.asarray(sizes, dtype=float)[:, None]
+    chosen = slice(None) if files is None else np.asarray(files, dtype=np.int64)
+    sums = np.asarray(reference.data[key + SEP + "sum"], dtype=float)[chosen]
+    squares = np.asarray(reference.data[key + SEP + "sum_sq"], dtype=float)[chosen]
+    edges = plot.distance_edges(observable, reference.data[key + SEP + "edges"])
+    sizes = np.asarray(sizes, dtype=float)[chosen][:, None]
     with np.errstate(divide="ignore", invalid="ignore"):
         mean = np.where(sizes > 0, sums / sizes, 0.0)
         variance = np.where(sizes > 0, np.clip(squares / sizes - mean ** 2, 0, None), 0.0)
-    counts = np.where(sizes > 0, np.asarray(counts, dtype=float)[:, None], 0.0)
+    counts = np.where(sizes > 0, np.asarray(counts, dtype=float)[chosen][:, None], 0.0)
 
     def draw(number):
         noise = rng.standard_normal((resamplings,) + sums.shape)
@@ -395,11 +420,15 @@ def floors(reference, counts, observables, second=None, resamplings=RESAMPLINGS,
             if where != scenario:
                 continue
             settings = observables.get(observable)
-            found = profile_values(reference, observable, scenario, profile, sizes, wanted,
-                                   _metric(observable, settings), resamplings, rng)
-            for short, numbers in found.items():
-                for value in numbers:
-                    keep(observable, scenario, {(profile, short): value})
+            # Of each figure of the profile, the files it is of (of the cell
+            # energy, of each incident energy drawn)
+            for figure, files in plot.profile_figures(observable, scenario, profile, reference,
+                                                      settings or {}):
+                found = profile_values(reference, observable, scenario, profile, sizes, wanted,
+                                       _metric(observable, settings), resamplings, rng, files)
+                for short, numbers in found.items():
+                    for value in numbers:
+                        keep(observable, scenario, {(figure, short): value})
         stored = [observable for observable, where in reference.per_event()
                   if where == scenario and observable in EVENT_METRICS]
         if not stored or not per_event:

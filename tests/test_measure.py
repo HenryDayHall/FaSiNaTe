@@ -162,7 +162,8 @@ def test_the_energy_settings_are_checked():
     with pytest.raises(measure.ObservableError) as error:
         measure.check_observables({"observables": {"energy_resolution": {"scenarios": ["s"]}}})
     assert str(error.value).endswith(
-        "radial_profile, longitudinal_profile, energy, intrinsic_angle, photon_separation, pi0")
+        "radial_profile, longitudinal_profile, cell_energy, energy, intrinsic_angle, "
+        "photon_separation, pi0, occupancy, deposited_energy")
 
 
 # ---------------------------------------------------------------------------
@@ -956,3 +957,146 @@ def test_the_best_link_is_of_the_highest_weight_the_first_of_equal_ones():
     links = [(5.0, 0, 10), (9.0, 0, 11), (9.0, 0, 12), (1.0, 1, 10)]
     assert measure.best_links(links, by_reco=True) == {0: 11, 1: 10}
     assert measure.best_links(links, by_reco=False) == {10: 0, 11: 0, 12: 0}
+
+
+# ---------------------------------------------------------------------------
+# The spectra of the showers' hits: the number of cells each occupies, the
+# total energy of its hits, and the energies of the cells
+
+
+def configured_spectra(**changed):
+    """The three spectra, each with its own settings changed as changed says,
+    e.g. cell_energy={"n_bins": 60}."""
+    hits = {"scenarios": ["s"], "hit_collections": ["EcalBarrelCollectionRec"]}
+    settings = {"occupancy": dict(hits, energies=[10, 50], n_bins=50),
+                "deposited_energy": dict(hits, energies=[10, 50], n_bins=50),
+                "cell_energy": dict(hits, energy_range=[1e-4, 100], n_bins=120,
+                                    energies=[10, 50])}
+    for name, extra in changed.items():
+        settings[name].update(extra)
+    return measure.check_observables({"observables": settings})[0]
+
+
+def hits_of(energies):
+    """ECAL barrel hits of these energies, anywhere in the top stave."""
+    return [(e, (10.0 * i, 1810.0, 0.0)) for i, e in enumerate(energies)]
+
+
+@pytest.fixture
+def spectra_files(tmp_path):
+    """Two inputs, of 10 and of 50 GeV photons: of the first, a shower of
+    three hits, one of a hit and one without energy, and one without the
+    incident photon (generator status 1); of the second, a shower of hits
+    below, in and above the bins of the cell energy (1e-4 to 100 GeV), and
+    one without hits."""
+    along = direction(90, 90)
+    first = write_showers(str(tmp_path / "gamma_10GeV_REC.edm4hep.root"), [
+        (1, 10 * along, hits_of([0.002, 0.02, 0.2])),
+        (1, 10 * along, hits_of([5.0, 0.0])),
+        (0, 10 * along, hits_of([1.0, 1.0, 1.0, 1.0]))])
+    second = write_showers(str(tmp_path / "gamma_50GeV_REC.edm4hep.root"), [
+        (1, 50 * along, hits_of([5e-5, 1.1e-3, 1.1e-3, 0.03, 0.3, 3.0, 300.0])),
+        (1, 50 * along, [])])
+    return [first, second]
+
+
+def measured_files(observables, paths, out):
+    measure.compute_simulator(observables, SIMULATOR, {"s": paths},
+                              measure.wanted(observables), out)
+    with np.load(out) as data:
+        return dict((key, data[key]) for key in data.files)
+
+
+def test_the_occupancy_counts_each_showers_hits_with_energy(spectra_files, tmp_path):
+    data = measured_files(configured_spectra(), spectra_files, str(tmp_path / "geant4.npz"))
+    # (the event without the incident photon is left out)
+    assert list(data["s__n_events"]) == [2, 2] and list(data["s__n_no_primary"]) == [1, 0]
+    assert data["occupancy__s__cells"].tolist() == [3, 1, 7, 0]
+    assert data["occupancy__s__cells"].dtype.kind == "i"
+    np.testing.assert_allclose(data["occupancy__s__true"], [10, 10, 50, 50])
+    # and the deposited energy is the total energy of its hits
+    np.testing.assert_allclose(data["deposited_energy__s__total"],
+                               [0.222, 5.0, 5e-5 + 2.2e-3 + 0.33 + 303.0, 0.0])
+    np.testing.assert_allclose(data["deposited_energy__s__true"], [10, 10, 50, 50])
+    for name in ("occupancy", "deposited_energy"):
+        # (what only draws them isn't recorded)
+        assert json.loads(str(data[name + "__s__settings"])) == {
+            "hit_collections": ["EcalBarrelCollectionRec"], "scenarios": ["s"]}
+
+
+def test_the_cell_energy_counts_the_hits_in_bins_of_their_energy(spectra_files, tmp_path):
+    """Stored as a profile of each file: of each bin, the hits in it summed
+    over the events, and the squares of each event's; the bins spaced evenly
+    in the logarithm of the energy, those outside them not counted."""
+    data = measured_files(configured_spectra(), spectra_files, str(tmp_path / "geant4.npz"))
+    key = "cell_energy__s__cells__"
+    edges = data[key + "edges"]
+    np.testing.assert_allclose(edges, np.geomspace(1e-4, 100, 121))
+    # 20 bins to a decade from 0.1 MeV, so a hit of E GeV is in bin
+    # 20 (log10 E + 4), rounded down
+    def bin_of(energy):
+        return int(np.searchsorted(edges, energy, side="right") - 1)
+    assert [bin_of(e) for e in (1.1e-3, 0.002, 0.02, 0.03, 0.2, 0.3, 3.0, 5.0)] == [
+        20, 26, 46, 49, 66, 69, 89, 93]
+    sums, squares = data[key + "sum"], data[key + "sum_sq"]
+    assert sums.shape == squares.shape == (2, 120)
+    expected = np.zeros((2, 120))
+    for energy in (0.002, 0.02, 0.2, 5.0):  # of the first file (not the one without energy)
+        expected[0, bin_of(energy)] += 1
+    for energy in (1.1e-3, 1.1e-3, 0.03, 0.3, 3.0):  # of the second (not 5e-5 GeV, nor 300)
+        expected[1, bin_of(energy)] += 1
+    np.testing.assert_array_equal(sums, expected)
+    # The two hits of 1.1 MeV are of one event, so its square is 4
+    assert squares[1, bin_of(1.1e-3)] == 4 and squares[0].sum() == 4
+    assert json.loads(str(data[key + "settings"])) == {
+        "energy_range": [1e-4, 100], "hit_collections": ["EcalBarrelCollectionRec"],
+        "n_bins": 120, "scenarios": ["s"]}
+
+
+def test_drawing_the_spectra_differently_needs_no_measuring_again(spectra_files, tmp_path):
+    out = str(tmp_path / "geant4.npz")
+    measured_files(configured_spectra(), spectra_files, out)
+    files = {"s": spectra_files}
+    for drawn in ({"occupancy": {"energies": None}}, {"occupancy": {"n_bins": 20}},
+                  {"deposited_energy": {"energies": [50], "n_bins": 80}},
+                  {"cell_energy": {"energies": [10, 50, 100]}},
+                  {"cell_energy": {"metric": "l1"}}):
+        assert measure.is_up_to_date(out, measure.wanted(configured_spectra(**drawn)), files) \
+            == (True, ""), drawn
+    for changed, why in (({"cell_energy": {"n_bins": 60}}, "the binning of cell_energy/cells "
+                          "changed"),
+                         ({"cell_energy": {"energy_range": [1e-3, 10]}},
+                          "the binning of cell_energy/cells changed"),
+                         ({"occupancy": {"hit_collections": ["EcalBarrelCollectionRec",
+                                                             "EcalEndcapsCollectionRec"]}},
+                          "the settings of occupancy changed")):
+        assert measure.is_up_to_date(out, measure.wanted(configured_spectra(**changed)), files) \
+            == (False, why), changed
+
+
+def test_the_spectra_settings_are_checked():
+    assert measure.drawn_energies("occupancy", {}) == [10.0, 50.0, 100.0]
+    assert measure.drawn_energies("occupancy", {"energies": None}) is None
+    assert measure.drawn_energies("cell_energy", {"energies": [20, 80.5]}) == [20.0, 80.5]
+    assert measure.spectrum_bins("deposited_energy", {}) == 50
+    assert measure.cell_energy_profiles("cell_energy", {}) == [
+        ("cells", (1e-4, 100.0, 120, measure.LOG))]
+    for name, settings, message in (
+            ("occupancy", {"hit_collections": None}, "observables.occupancy needs "
+                                                     "hit_collections"),
+            ("deposited_energy", {"energies": []}, "observables.deposited_energy.energies should "
+                                                   "be the incident energies to draw, in GeV"),
+            ("occupancy", {"energies": [10, -50]}, "observables.occupancy.energies should be"),
+            ("cell_energy", {"energies": 10}, "observables.cell_energy.energies should be"),
+            ("occupancy", {"n_bins": 0}, "observables.occupancy.n_bins should be a number of "
+                                         "bins, at least 1"),
+            ("cell_energy", {"n_bins": 2.5}, "observables.cell_energy.n_bins should be a number "
+                                             "of bins"),
+            ("cell_energy", {"energy_range": [0, 100]},
+             "observables.cell_energy.energy_range should be [first, last], the lowest and "
+             "highest edges of the bins in GeV, above 0"),
+            ("cell_energy", {"energy_range": [100, 1e-4]}, "energy_range should be [first, last]"),
+            ("cell_energy", {"energy_range": 100}, "energy_range should be [first, last]")):
+        with pytest.raises(measure.ObservableError) as error:
+            configured_spectra(**{name: settings})
+        assert message in str(error.value), (settings, str(error.value))

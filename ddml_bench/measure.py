@@ -47,6 +47,22 @@ The observables known (the keys of `observables` in the configuration):
                         particle_collections of the PDG codes in pdg, [22]; all
                         of them without pdg). The figures take the mean number
                         of reconstructed photons in bins of the separation
+  occupancy             the number of each event's occupied cells: its
+                        reconstructed hits in hit_collections with energy, with
+                        the incident particle's energy; the figures histogram
+                        it at each incident energy in energies
+                        (ddml_bench/plot.py)
+  deposited_energy      the total energy of each event's reconstructed hits in
+                        hit_collections (as the calorimeter's calibration gives
+                        them, in GeV), with the incident particle's energy;
+                        the figures histogram it as the occupancy's
+  cell_energy           the energies of the reconstructed hits: the number of
+                        hits in each of n_bins bins spaced evenly in the
+                        logarithm of the energy, from the first to the last
+                        of energy_range (GeV), stored as the profiles are, but
+                        counting hits rather than adding their energies; the
+                        figures draw the files of each incident energy in
+                        energies
 
 The incident particle is the first MC particle with generator status 1 (the
 particle gun's), from the MC truth collection: MCParticles, as ddsim names it in
@@ -54,15 +70,19 @@ EDM4hep and the reconstruction passes it on, or MCParticle, its LCIO name (the
 separation takes both of an event that has exactly two, the photons of a
 di-photon event). Each
 profile is stored per input file of the scenario, as the sum over events of each
-bin's energy and of its square, with the number of events; the mean energy per
-event in a bin, and its statistical uncertainty, follow from those. The energy
-and the intrinsic angles are stored per event (the central 90% needs every
-event, and the residuals can be binned anew), in the order of the files, each
-file's events in turn. Keys, with "__" between the parts:
+bin's energy (or, of the cell energy, its number of hits) and of its square,
+with the number of events; the mean energy per event in a bin, and its
+statistical uncertainty, follow from those. The energy, the intrinsic angles,
+the occupancy and the deposited energy are stored per event (the central 90%
+needs every event, and the residuals and spectra can be binned anew), in the
+order of the files, each file's events in turn. Keys, with "__" between the
+parts:
 
   <observable>__<scenario>__<profile>__edges        bin edges
   <observable>__<scenario>__<profile>__sum          [file, bin] sum of energies, GeV
+                                                    (of the cell energy, of hits)
   <observable>__<scenario>__<profile>__sum_sq       [file, bin] sum of squares, GeV^2
+                                                    (of the cell energy, of hits^2)
   <observable>__<scenario>__<profile>__settings     the settings, as JSON
   energy__<scenario>__reconstructed                 [event] reconstructed energy, GeV
   energy__<scenario>__true                          [event] incident energy, GeV
@@ -83,6 +103,13 @@ file's events in turn. Keys, with "__" between the parts:
   photon_separation__<scenario>__energy             [event] mean energy of the two, GeV
   photon_separation__<scenario>__n_photons          [event] reconstructed photons
   photon_separation__<scenario>__settings           the settings, as JSON
+  occupancy__<scenario>__cells                      [event] occupied cells (hits with
+                                                    energy)
+  occupancy__<scenario>__true                       [event] incident energy, GeV
+  occupancy__<scenario>__settings                   the settings, as JSON
+  deposited_energy__<scenario>__total               [event] energy of the hits, GeV
+  deposited_energy__<scenario>__true                [event] incident energy, GeV
+  deposited_energy__<scenario>__settings            the settings, as JSON
   <scenario>__files                                 the reconstructed files, relative
                                                     to paths.data_dir
   <scenario>__seeds                                 [file] the ddsim seed each was
@@ -150,8 +177,10 @@ def _numbers(settings, key, observable, kind=float):
                               % (observable, key))
 
 
-# Each returns [(profile name, (first edge, last edge, number of bins))]; the
+# Each returns [(profile name, (first edge, last edge, number of bins))], with
+# LOG after the number of bins for bins spaced evenly in the logarithm; the
 # binning is plain numbers, so the plan can be checked without numpy.
+LOG = "log"
 
 
 def radial_profiles(observable, settings):
@@ -173,16 +202,51 @@ def longitudinal_profiles(observable, settings):
     return [("layers", (-0.5, max_layer + 0.5, max_layer + 1))]
 
 
+# The cell energy's bins when the settings don't say: from 0.1 MeV to 100 GeV,
+# 20 to a decade. ILD's reconstruction (ILDConfig) keeps the ECAL's hits above
+# half a MIP, and calibrates a MIP to 6.4 MeV in its first 20 layers (12.9 MeV
+# in the rest), so its hits are above about 3 MeV, and these bins reach well
+# beyond them on either side; the figures leave out the bins every simulator
+# has empty
+CELL_ENERGY_RANGE = (1e-4, 100.0)
+CELL_ENERGY_BINS = 120
+
+
+def cell_energy_profiles(observable, settings):
+    """The cell energy's one profile, cells: n_bins bins spaced evenly in the
+    logarithm of the hits' energy, from the first to the last of energy_range
+    (GeV; CELL_ENERGY_RANGE and CELL_ENERGY_BINS if not given)."""
+    given = settings.get("energy_range")
+    first, last = CELL_ENERGY_RANGE if given is None else (
+        given if isinstance(given, list) and len(given) == 2 else (None, None))
+    bins = settings.get("n_bins")
+    bins = CELL_ENERGY_BINS if bins is None else bins
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (first, last)) \
+            or not 0 < first < last:
+        raise ObservableError("observables.%s.energy_range should be [first, last], the lowest "
+                              "and highest edges of the bins in GeV, above 0, e.g. [1.0e-4, 100]"
+                              % observable)
+    if not isinstance(bins, int) or isinstance(bins, bool) or bins < 1:
+        raise ObservableError("observables.%s.n_bins should be a number of bins, at least 1"
+                              % observable)
+    return [("cells", (float(first), float(last), bins, LOG))]
+
+
 def bin_edges(binning):
     import numpy as np
-    first, last, n_bins = binning
+    first, last, n_bins = binning[:3]
+    if LOG in binning[3:]:
+        return np.geomspace(first, last, n_bins + 1)
     return np.linspace(first, last, n_bins + 1)
 
 
-# observable: (its profiles, what it needs from each hit)
+# observable: (its profiles, what it needs from each hit, and what each hit
+# adds to its bin: its energy, or itself (HIT), so that the bins count hits)
+HIT = "hit"
 KINDS = {
-    "radial_profile": (radial_profiles, "radius"),
-    "longitudinal_profile": (longitudinal_profiles, "layer"),
+    "radial_profile": (radial_profiles, "radius", "energy"),
+    "longitudinal_profile": (longitudinal_profiles, "layer", "energy"),
+    "cell_energy": (cell_energy_profiles, "energy", HIT),
 }
 
 
@@ -286,14 +350,19 @@ def bounding_box(observable, settings):
     return float(side)
 
 
-def check_angles(observable, settings):
-    """The settings of the intrinsic angle."""
+def check_hits(observable, settings):
+    """The hit collections of an observable of the reconstructed hits."""
     collections = settings.get("hit_collections")
     if not isinstance(collections, list) or not collections \
             or not all(isinstance(c, str) and c for c in collections):
         raise ObservableError("observables.%s needs hit_collections, a list of the collections "
                               "of reconstructed calorimeter hits, e.g. [EcalBarrelCollectionRec]"
                               % observable)
+
+
+def check_angles(observable, settings):
+    """The settings of the intrinsic angle."""
+    check_hits(observable, settings)
     bounding_box(observable, settings)
     residual_binning(observable, settings)  # and hit_fractions with it
 
@@ -900,6 +969,92 @@ def measure_pi0(observable, settings, branches, start, stop, primary, hits):
     return result
 
 
+# The spectra of the showers' hits: the number of cells each shower occupies,
+# the total energy of its hits, and (a profile, KINDS) the energies of the
+# hits, each drawn at the incident energies in energies, a figure each
+
+# The observables whose figures are of the incident energies in energies
+PER_ENERGY = ("occupancy", "deposited_energy", "cell_energy")
+# The incident energies (GeV) of their figures when the settings don't say
+# (energies: null draws every energy measured)
+SPECTRUM_ENERGIES = (10.0, 50.0, 100.0)
+# The bins of each figure of the occupancy and of the deposited energy when
+# the settings don't say: across Geant4's values at its energy
+SPECTRUM_BINS = 50
+
+
+def drawn_energies(observable, settings):
+    """The incident energies (GeV) of the figures of a spectrum, a figure
+    each: energies in the settings, SPECTRUM_ENERGIES if they don't have it,
+    or None for every energy measured (energies: null)."""
+    if "energies" not in settings:
+        return list(SPECTRUM_ENERGIES)
+    energies = settings["energies"]
+    if energies is None:
+        return None
+    if not isinstance(energies, list) or not energies or not all(
+            isinstance(e, (int, float)) and not isinstance(e, bool) and e > 0 for e in energies):
+        raise ObservableError("observables.%s.energies should be the incident energies to draw, "
+                              "in GeV, a figure each (e.g. [10, 50, 100]), or null for every "
+                              "energy measured" % observable)
+    return [float(e) for e in energies]
+
+
+def spectrum_bins(observable, settings):
+    """The number of bins of each figure of the occupancy or the deposited
+    energy: n_bins in the settings, or SPECTRUM_BINS."""
+    bins = settings.get("n_bins")
+    bins = SPECTRUM_BINS if bins is None else bins
+    if not isinstance(bins, int) or isinstance(bins, bool) or bins < 1:
+        raise ObservableError("observables.%s.n_bins should be a number of bins, at least 1"
+                              % observable)
+    return bins
+
+
+def check_spectrum(observable, settings):
+    """The settings of the occupancy, or of the deposited energy."""
+    check_hits(observable, settings)
+    drawn_energies(observable, settings)
+    spectrum_bins(observable, settings)
+
+
+def hits_with_energy(settings, hits):
+    """The event index and the energy of each of the hits (read_hits()) of
+    the observable's hit_collections that has energy: each reconstructed hit
+    is a cell."""
+    import numpy as np
+    parts = [hit for hit in hits if hit[0] in settings["hit_collections"]]
+    event = np.concatenate([p[1] for p in parts] + [np.zeros(0, dtype=np.int64)])
+    energy = np.concatenate([p[2] for p in parts] + [np.zeros(0)])
+    with_energy = energy > 0
+    return event[with_energy], energy[with_energy]
+
+
+def occupancy_items(observable, settings):
+    return ("cells", "true")
+
+
+def measure_occupancy(observable, settings, branches, start, stop, primary, hits):
+    """The number of each event's occupied cells, its hits with energy, and
+    the incident particle's energy."""
+    import numpy as np
+    event, _ = hits_with_energy(settings, hits)
+    return {"cells": np.bincount(event, minlength=stop - start).astype(np.int64),
+            "true": primary[2]}
+
+
+def deposited_items(observable, settings):
+    return ("total", "true")
+
+
+def measure_deposited(observable, settings, branches, start, stop, primary, hits):
+    """The total energy of each event's hits, and the incident particle's."""
+    import numpy as np
+    event, energy = hits_with_energy(settings, hits)
+    return {"total": np.bincount(event, weights=energy, minlength=stop - start),
+            "true": primary[2]}
+
+
 # The observables of each event as a whole, stored per event rather than in
 # bins, as the figures need every event: observable: (what checks its
 # settings, what is stored of each event (given the settings), and what
@@ -909,6 +1064,8 @@ PER_EVENT = {
     "intrinsic_angle": (check_angles, angle_items, measure_angles),
     "photon_separation": (check_separation, separation_items, measure_separation),
     "pi0": (check_pi0, pi0_items, measure_pi0),
+    "occupancy": (check_spectrum, occupancy_items, measure_occupancy),
+    "deposited_energy": (check_spectrum, deposited_items, measure_deposited),
 }
 # Of those, the observables that store some of their items per object of an
 # event rather than per event (e.g. per pi0 candidate): observable: (the item
@@ -933,7 +1090,11 @@ ADDED_SETTINGS = {"intrinsic_angle": {"bounding_box": None}}
 DRAWING = {"intrinsic_angle": ("max_residual", "n_bins"),
            "photon_separation": ("max_separation", "n_bins"),
            "pi0": ("reconstructed_energy", "mass_range", "mass_bins", "energy_range",
-                   "energy_bins", "theta_range", "theta_bins", "phi_range", "phi_bins")}
+                   "energy_bins", "theta_range", "theta_bins", "phi_range", "phi_bins"),
+           "occupancy": ("energies", "n_bins"),
+           "deposited_energy": ("energies", "n_bins"),
+           # (its bins, energy_range and n_bins, are measured)
+           "cell_energy": ("energies",)}
 
 
 def observable_settings(name, settings):
@@ -965,6 +1126,8 @@ def check_observables(config):
             KINDS[name][0](name, settings)  # check the binning early
             if not settings.get("hit_collections"):
                 raise ObservableError("observables.%s needs hit_collections" % name)
+        if name in PER_ENERGY:
+            drawn_energies(name, settings)
         for scenario in settings["scenarios"]:
             if scenario not in scenarios:
                 scenarios.append(scenario)
@@ -1240,13 +1403,14 @@ def count_reconstructed(branches, settings, observable, start, stop):
     return count
 
 
-def accumulate(edges, values, energy, event, n_events, keep_events):
-    """Per bin, the sum over the kept events of the bin's energy, and of its square."""
+def accumulate(edges, values, weights, event, n_events, keep_events):
+    """Per bin, the sum over the kept events of what the hits add to the bin
+    (weights: their energies, or ones to count them), and of its square."""
     import numpy as np
     n_bins = len(edges) - 1
     index = np.searchsorted(edges, values, side="right") - 1
     valid = (index >= 0) & (index < n_bins) & np.isfinite(values)
-    per_event = np.bincount(event[valid] * n_bins + index[valid], weights=energy[valid],
+    per_event = np.bincount(event[valid] * n_bins + index[valid], weights=weights[valid],
                             minlength=n_events * n_bins).reshape(n_events, n_bins)
     per_event = per_event[keep_events]
     return per_event.sum(axis=0), (per_event ** 2).sum(axis=0)
@@ -1401,7 +1565,7 @@ def measure_file(path, observables, profiles, simulator, cache):
                 for what, stored in events[name].items():
                     stored.append(measured[what][kept if what in per_object else has])
             for collection, event, energy, position, cell_id in hits:
-                values = {}
+                values = {"energy": energy}
                 if "radius" in by_collection[collection]:
                     offset = position - vertex[event]
                     along = np.einsum("ij,ij->i", offset, direction[event])
@@ -1425,10 +1589,12 @@ def measure_file(path, observables, profiles, simulator, cache):
                                 "0 to %d; check observables.%s.cell_id_encoding and "
                                 "max_layer" % (100 * outside.mean(), collection, max_layer,
                                                name))
+                    # Each hit adds its energy to its bin, or itself (HIT)
+                    weights = np.ones_like(energy) if KINDS[name][2] == HIT else energy
                     for (obs, profile), edges in profiles.items():
                         if obs != name:
                             continue
-                        total, total_sq = accumulate(edges, values[need], energy, event, n, has)
+                        total, total_sq = accumulate(edges, values[need], weights, event, n, has)
                         sums[(obs, profile)][0] += total
                         sums[(obs, profile)][1] += total_sq
     finally:
