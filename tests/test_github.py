@@ -12,6 +12,7 @@ plots and metrics are the same."""
 import json
 import os
 import shutil
+import sys
 import time
 
 import numpy as np
@@ -93,6 +94,119 @@ def test_the_workflow_runs_the_commands_in_the_container_it_names():
 
 
 # ---------------------------------------------------------------------------
+# The samples earlier runs kept
+
+
+def kept_sample(root, name, run, created, files=None, **fields):
+    """The artifact name, kept by run at created (ISO 8601), as the fake gh
+    has it (tests/fakes/bin/gh): the files of the folder files, or else a
+    sample.json that says which run kept it; the run is what fields say
+    (event, path, head_branch, head_repository_id), else a push to main of the
+    workflow, for the repository's own commit."""
+    folder = os.path.join(root, name, str(run))
+    if files:
+        shutil.copytree(files, folder)
+    else:
+        os.makedirs(folder)
+        with open(os.path.join(folder, github.SAMPLE_RECORD), "w") as stream:
+            json.dump({"kept_by": run}, stream)
+    with open(folder + ".created", "w") as stream:
+        stream.write(created)
+    if fields:
+        os.makedirs(os.path.join(root, "runs"), exist_ok=True)
+        with open(os.path.join(root, "runs", "%d.json" % run), "w") as stream:
+            json.dump(fields, stream)
+
+
+def test_samples_are_taken_from_this_workflows_runs_on_its_branch_or_the_default_one(
+        tmp_path, monkeypatch):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"repository": {"default_branch": "trunk"}}))
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", "42")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/feature")
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF",
+                       "someone/FaSiNaTe/.github/workflows/renamed.yml@refs/heads/feature")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    assert github.sample_sources() == {"repository_id": "42",
+                                       "workflow": ".github/workflows/renamed.yml",
+                                       "branches": ["feature", "trunk"]}
+    # A tag pushed, with an event that doesn't name the default branch: no
+    # branch, so nothing is taken
+    event.write_text("{}")
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/v1")
+    monkeypatch.delenv("GITHUB_WORKFLOW_REF")
+    assert github.sample_sources() == {"repository_id": "42", "workflow": github.WORKFLOW,
+                                       "branches": []}
+
+
+SOURCES = {"repository_id": "1", "workflow": github.WORKFLOW, "branches": ["main"]}
+
+
+def test_a_kept_sample_is_taken_only_from_this_repositorys_own_runs_of_the_workflow(
+        tmp_path, monkeypatch, capsys):
+    # The fake gh, run by this Python
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    shutil.copy(os.path.join(REPO, "tests", "fakes", "bin", "gh"), str(fakes / "gh"))
+    os.chmod(str(fakes / "gh"), 0o755)
+    os.symlink(sys.executable, str(fakes / "python3"))
+    monkeypatch.setenv("PATH", str(fakes) + os.pathsep + os.environ.get("PATH", ""))
+    root = str(tmp_path / "artifacts")
+    monkeypatch.setenv("FAKE_GH_DIR", root)
+    name = "low-cost-sample-another-0123456789abcdef"
+    kept_sample(root, name, 10, "2026-11-01T00:00:00Z")
+    # Newer, but not runs of this workflow pushed to main: a fork's pull
+    # request (from the fork's own main), a pull request of the repository's
+    # own, a push run by another workflow, a push to another branch, and a run
+    # of this workflow for a pull request
+    kept_sample(root, name, 11, "2026-11-02T00:00:00Z", event="pull_request",
+                path=".github/workflows/ci.yml", head_repository_id=2)
+    kept_sample(root, name, 12, "2026-11-03T00:00:00Z", event="pull_request",
+                path=".github/workflows/ci.yml", head_branch="patch")
+    kept_sample(root, name, 13, "2026-11-04T00:00:00Z", path=".github/workflows/ci.yml")
+    kept_sample(root, name, 14, "2026-11-05T00:00:00Z", head_branch="feature")
+    kept_sample(root, name, 15, "2026-11-06T00:00:00Z", event="pull_request")
+    incoming = str(tmp_path / "incoming")
+
+    def find(sources):
+        found = github.find_sample(name, "someone/FaSiNaTe", incoming, sources)
+        with open(os.path.join(incoming, github.SAMPLE_RECORD)) as stream:
+            assert json.load(stream) == {"kept_by": found["run"]}
+        return found
+
+    assert find(SOURCES) == {"run": 10, "branch": "main", "event": "push"}
+    said = capsys.readouterr().out
+    for run, why in ((11, "it ran on another repository's commit"),
+                     (12, "it ran on the branch patch"),
+                     (13, "it is a run of .github/workflows/ci.yml, not of " + github.WORKFLOW),
+                     (14, "it ran on the branch feature"),
+                     (15, "it ran for a pull_request event")):
+        assert "the artifact %s of run %d isn't taken, as %s" % (name, run, why) in said, said
+    with open(os.path.join(root, "calls.log")) as stream:
+        downloads = [line for line in stream.read().splitlines() if line.startswith("run ")]
+    assert downloads == ["run download 10 --repo someone/FaSiNaTe --name %s --dir %s"
+                         % (name, incoming)]
+    # On the branch feature, its own push is taken
+    assert find(dict(SOURCES, branches=["feature", "main"]))["run"] == 14
+    # A run started by hand counts as a push does
+    kept_sample(root, name, 16, "2026-11-07T00:00:00Z", event="workflow_dispatch")
+    assert find(SOURCES) == {"run": 16, "branch": "main", "event": "workflow_dispatch"}
+
+    # Nothing is taken where only others kept one, nor where no branch is known
+    other = "low-cost-sample-another-fedcba9876543210"
+    kept_sample(root, other, 21, "2026-11-08T00:00:00Z", event="pull_request",
+                head_repository_id=2)
+    assert github.find_sample(other, "someone/FaSiNaTe", incoming + "2", SOURCES) is None
+    assert not os.path.exists(incoming + "2")
+    with open(os.path.join(root, "calls.log")) as stream:
+        calls = stream.read()
+    assert github.find_sample(name, "someone/FaSiNaTe", incoming + "3",
+                              dict(SOURCES, branches=[])) is None
+    with open(os.path.join(root, "calls.log")) as stream:
+        assert stream.read() == calls
+
+
+# ---------------------------------------------------------------------------
 # End to end, on the fakes
 
 
@@ -133,8 +247,15 @@ class Runner(object):
         self.work = os.path.join(bench.tmp, "low_cost_run")
         self.output = os.path.join(bench.tmp, "github_output")
         self.summary = os.path.join(bench.tmp, "github_summary")
+        # A push to main, of the repository the fake gh has (tests/fakes/bin/gh)
+        event = os.path.join(bench.tmp, "github_event.json")
+        with open(event, "w") as stream:
+            json.dump({"repository": {"default_branch": "main"}}, stream)
         bench.env.update(GITHUB_OUTPUT=self.output, GITHUB_STEP_SUMMARY=self.summary,
                          GITHUB_REPOSITORY="someone/FaSiNaTe", GITHUB_RUN_ID="77",
+                         GITHUB_REPOSITORY_ID="1", GITHUB_REF="refs/heads/main",
+                         GITHUB_WORKFLOW_REF="someone/FaSiNaTe/" + github.WORKFLOW
+                         + "@refs/heads/main", GITHUB_EVENT_PATH=event,
                          FAKE_GH_DIR=artifacts or os.path.join(str(tmp), "artifacts"))
 
     def run(self, *args, **options):
@@ -291,13 +412,21 @@ def test_a_sample_kept_by_an_earlier_run_is_taken_rather_than_made_again(tmp_pat
     report.run("report")
     # The keep job keeps it as an artifact of the run
     artifact = json.loads(report.outputs()["keep"])[0]
-    stored = os.path.join(str(tmp_path), "artifacts", artifact, "77")
+    artifacts = os.path.join(str(tmp_path), "artifacts")
+    stored = os.path.join(artifacts, artifact, "77")
     shutil.copytree(os.path.join(report.work, "keep", artifact), stored)
+    # and a fork's pull request kept one of the same name later, which isn't
+    # taken, whatever it holds
+    kept_sample(artifacts, artifact, 78, "2026-11-02T00:00:00Z", event="pull_request",
+                path=".github/workflows/ci.yml", head_repository_id=2,
+                files=os.path.join(report.work, "keep", artifact))
 
-    # A later run of the same model, software and settings takes it
+    # A later run of the same model, software and settings takes the first
     later = Runner(tmp_path, published, "later")
     status, output = later.run("plan", "--events", "3")
-    assert "another: its sample was made by run 77" in output, output
+    assert "the artifact %s of run 78 isn't taken, as it ran on another repository's commit" \
+        % artifact in output, output
+    assert "another: its sample was made by run 77 on main" in output, output
     assert later.outputs()["chains"] == "0" and later.outputs()["report"] == "true"
     again = Runner(tmp_path, published, "report-again")
     again.take(later, "plan.json", "samples", "data")
@@ -305,8 +434,8 @@ def test_a_sample_kept_by_an_earlier_run_is_taken_rather_than_made_again(tmp_pat
     assert_same_measurements(again.bench.path("observables", "another_n3.npz"),
                              report.bench.path("observables", "another_n3.npz"))
     assert json.loads(again.outputs()["keep"]) == []
-    assert "made by an earlier run, https://github.com/someone/FaSiNaTe/actions/runs/77" in \
-        open(again.summary).read()
+    assert "made by an earlier run, https://github.com/someone/FaSiNaTe/actions/runs/77 " \
+        "(a push to main)" in open(again.summary).read()
     # A new label is only drawn otherwise, but a change to what the model is
     # makes it again, as does --fresh
     status, output = later.run("plan", "--events", "3", "--fresh")

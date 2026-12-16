@@ -8,7 +8,9 @@
 #   plan      fetch what is published, choose the models, split their samples
 #             into chains (a simulation, its reconstruction, its measurement)
 #             and pack them into shards; a sample an earlier run made of the
-#             same model, software and settings is taken rather than made
+#             same model, software and settings is taken rather than made, if
+#             that run was this workflow's, pushed or started by hand, on this
+#             branch or the default one (never a pull request's)
 #   software  build DDML, ILDConfig and the patches once, in the cache
 #   shard     a job per shard, running its chains in Key4hep's container
 #   report    merge the measurements, draw the plots, write the summary

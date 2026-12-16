@@ -56,6 +56,7 @@ The report says what the chains took against their estimates, and so how fast th
 Runs are kept small:
 
 - **Only what is new runs.** Only models without published full measurements are tested. A sample made before, of the same model, software and settings, is reused for 90 days instead of being made again. Its fingerprint covers the model's description (but not its label or plot style), its own Python code, the software, the events, the observables, and the inputs. So adding a second model later runs only that one. Changing a model's colour runs only the report.
+- **Only samples this repository made are reused.** A sample is taken only from a run of this workflow in this repository itself, pushed or started by hand, on the same branch or the default branch. A pull request's run never counts: it runs the pull request's own workflows, so a fork could upload an artifact with a sample's name and made-up measurements. The plan says which artifacts it passed over, and why; the summary says which run made each sample it took.
 - **Budget.** A plan over `github.budget_hours` of runner time (40) is refused, as is one with a shard over `github.deadline_hours`. Use fewer events of the costly scenarios, e.g. `low_cost.events.tau_pairs: 500` in `configs/github.yaml`, or fewer models at once.
 - **One run per branch at a time.** A push while one runs waits for it, and then takes what it made.
 

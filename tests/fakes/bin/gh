@@ -6,8 +6,15 @@ made in <run>.created (ISO 8601) beside it, if it has one.
 
   gh api -X GET repos/<repository>/actions/artifacts -f name=<artifact> [-f ...]
       prints the artifacts of that name, as GitHub's REST API lists them
+  gh api repos/<repository>/actions/runs/<run>
+      prints the run, as GitHub's REST API gives it
   gh run download <run> --repo <repository> --name <artifact> --dir <folder>
       copies the artifact of that run into folder
+
+A run is a push to main of .github/workflows/low-cost.yml, run for the
+repository's own commit (the repository's id is 1), unless
+$FAKE_GH_DIR/runs/<run>.json says otherwise, with any of event, path,
+head_branch and head_repository_id (a fork's, if not 1).
 
 Every call is noted in $FAKE_GH_DIR/calls.log; anything else fails.
 """
@@ -16,6 +23,8 @@ import json
 import os
 import shutil
 import sys
+
+REPOSITORY_ID = 1
 
 root = os.environ.get("FAKE_GH_DIR")
 args = sys.argv[1:]
@@ -34,6 +43,17 @@ def option(name):
     return args[args.index(name) + 1]
 
 
+def run_of(run):
+    """What the run was: {event, path, head_branch, head_repository_id}."""
+    fields = {"event": "push", "path": ".github/workflows/low-cost.yml", "head_branch": "main",
+              "head_repository_id": REPOSITORY_ID}
+    path = os.path.join(root, "runs", "%s.json" % run)
+    if os.path.isfile(path):
+        with open(path) as stream:
+            fields.update(json.load(stream))
+    return fields
+
+
 if args[:3] == ["api", "-X", "GET"] and args[3].endswith("/actions/artifacts"):
     fields = dict(args[i + 1].split("=", 1) for i in range(4, len(args) - 1) if args[i] == "-f")
     name = fields.get("name", "")
@@ -43,11 +63,28 @@ if args[:3] == ["api", "-X", "GET"] and args[3].endswith("/actions/artifacts"):
         if not os.path.isdir(os.path.join(folder, run)):
             continue
         created = os.path.join(folder, run + ".created")
+        what = run_of(run)
         found.append({"id": 1000 + len(found), "name": name, "expired": False,
                       "created_at": open(created).read().strip()
                       if os.path.isfile(created) else "2026-11-01T00:00:00Z",
-                      "workflow_run": {"id": int(run), "head_branch": "main"}})
+                      "workflow_run": {"id": int(run), "repository_id": REPOSITORY_ID,
+                                       "head_repository_id": what["head_repository_id"],
+                                       "head_branch": what["head_branch"]}})
     print(json.dumps({"total_count": len(found), "artifacts": found}))
+elif len(args) == 2 and args[0] == "api" and len(args[1].split("/")) == 6 \
+        and args[1].split("/")[3:5] == ["actions", "runs"] and args[1].split("/")[5].isdigit():
+    parts = args[1].split("/")
+    run, repository = parts[5], "/".join(parts[1:3])
+    what = run_of(run)
+    own = what["head_repository_id"] == REPOSITORY_ID
+    # (GitHub gives the workflow's path with the branch, as in its documentation's example)
+    print(json.dumps({"id": int(run), "event": what["event"],
+                      "path": "%s@%s" % (what["path"], what["head_branch"]),
+                      "head_branch": what["head_branch"],
+                      "repository": {"id": REPOSITORY_ID, "full_name": repository},
+                      "head_repository": {"id": what["head_repository_id"],
+                                          "full_name": repository if own
+                                          else "someone-else/FaSiNaTe"}}))
 elif args[:2] == ["run", "download"]:
     run, name, target = args[2], option("--name"), option("--dir")
     source = os.path.join(root, name, run)
