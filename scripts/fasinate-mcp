@@ -35,4 +35,5 @@ else
     python=$project/.venv/bin/python
 fi
 
-PYTHONPATH=$repo${PYTHONPATH:+:$PYTHONPATH} exec "$python" -m fasinate_mcp "$@"
+cd "$repo"   # never from the project: python -m imports from the working folder
+PYTHONSAFEPATH=1 PYTHONPATH=$repo${PYTHONPATH:+:$PYTHONPATH} exec "$python" -m fasinate_mcp "$@"
