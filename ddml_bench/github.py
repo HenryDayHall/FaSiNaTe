@@ -34,7 +34,10 @@ plan    On a runner, with Python, PyYAML and numpy (plan_run()). Checks that
         the inputs. The report keeps each sample it makes as the artifact
         low-cost-sample-<model>-<fingerprint> (for 90 days), and a later run
         of a model with the same fingerprint downloads it with GitHub's gh
-        (find_sample()) rather than make it again, unless --fresh. The rest of
+        (find_sample()) rather than make it again, unless --fresh: only one
+        kept by this repository's own run of this workflow, pushed or started
+        by hand, on this run's branch or the default one (sample_sources()),
+        never a pull request's, which a fork controls. The rest of
         the sample is split into chains, each a simulation, its reconstruction
         and the measurement of that one reconstruction, whose time is
         estimated as low_cost.estimate() estimates it, divided by the runner's
@@ -112,6 +115,11 @@ KEEP = "keep"
 RESULTS = "results"
 SAMPLE_ARTIFACT = "low-cost-sample-%s-%s"
 SAMPLE_RECORD = "sample.json"
+# The workflow whose runs' kept samples a run takes (unless
+# $GITHUB_WORKFLOW_REF names it), and the events of those runs: a push, or by
+# hand (sample_sources())
+WORKFLOW = ".github/workflows/low-cost.yml"
+SAMPLE_EVENTS = ("push", "workflow_dispatch")
 JOB_START = "FASINATE_GITHUB_JOB_START"
 IMAGE = "FASINATE_GITHUB_IMAGE"
 ENTRY = os.path.join(REPO_DIR, "scripts", "ddml-bench")
@@ -297,10 +305,76 @@ def fingerprint(model, task, plan, config, layout, digests):
     })
 
 
-def find_sample(name, repository, folder):
-    """Download the newest artifact of that name of the repository's workflow
-    runs that hasn't expired into folder, with GitHub's gh (with the token in
-    $GH_TOKEN); returns the id of its run, or None."""
+def sample_sources():
+    """The earlier runs whose kept samples this run takes, from the workflow's
+    environment: {repository_id, workflow, branches}. Only this repository's
+    own runs ($GITHUB_REPOSITORY_ID) of this workflow (its path, from
+    $GITHUB_WORKFLOW_REF, or WORKFLOW), pushed or started by hand
+    (SAMPLE_EVENTS), on this run's branch ($GITHUB_REF) or the repository's
+    default one (from the event, $GITHUB_EVENT_PATH), as GitHub shares its
+    caches. A pull request's run never counts: it runs the workflows of the
+    pull request's own commit, which can upload an artifact of any name from a
+    fork. branches is empty where neither branch is known, and nothing is
+    taken then."""
+    workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)[0].split("/", 2)
+    branches = []
+    ref = os.environ.get("GITHUB_REF", "")
+    if ref.startswith("refs/heads/") and ref != "refs/heads/":
+        branches.append(ref[len("refs/heads/"):])
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
+            default = json.load(stream)["repository"]["default_branch"]
+    except (KeyError, OSError, ValueError, TypeError):
+        default = None
+    if isinstance(default, str) and default and default not in branches:
+        branches.append(default)
+    return {"repository_id": os.environ.get("GITHUB_REPOSITORY_ID") or None,
+            "workflow": workflow[2] if len(workflow) == 3 and workflow[2] else WORKFLOW,
+            "branches": branches}
+
+
+def _dig(value, *keys):
+    """value[key][key]..., or None where one isn't there."""
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+def _distrust(sources, run, listed=False):
+    """Why an earlier run isn't one whose kept samples this run takes
+    (sample_sources()), or None if it is: run as GitHub's API gives it (gh api
+    repos/<repository>/actions/runs/<id>), or, listed, as it lists the run of
+    an artifact, which says nothing of the run's event or workflow (those are
+    looked at in the run itself, before anything is downloaded)."""
+    if listed:
+        repository, head = run.get("repository_id"), run.get("head_repository_id")
+    else:
+        repository, head = _dig(run, "repository", "id"), _dig(run, "head_repository", "id")
+    if repository is None or head is None:
+        return "GitHub doesn't say which repository it ran for"
+    if str(head) != str(repository):
+        return "it ran on another repository's commit (a fork's pull request)"
+    if sources["repository_id"] and str(repository) != sources["repository_id"]:
+        return "it is another repository's run"
+    branch = run.get("head_branch")
+    if branch not in sources["branches"]:
+        return "it ran on the branch %s, neither this run's nor the default one" % branch
+    if listed:
+        return None
+    if run.get("event") not in SAMPLE_EVENTS:
+        return "it ran for a %s event, not a push or by hand" % run.get("event")
+    path = str(run.get("path") or "").split("@", 1)[0]
+    if path != sources["workflow"]:
+        return "it is a run of %s, not of %s" % (path or "another workflow", sources["workflow"])
+    return None
+
+
+def find_sample(name, repository, folder, sources):
+    """Download into folder the newest artifact of that name of the
+    repository's workflow runs that hasn't expired and was kept by a run that
+    this run takes samples from (sources: sample_sources(); _distrust()), with
+    GitHub's gh (with the token in $GH_TOKEN); returns {run, branch, event} of
+    that run, or None."""
     def gh(*args):
         try:
             done = subprocess.run(["gh"] + list(args), stdin=subprocess.DEVNULL,
@@ -313,8 +387,10 @@ def find_sample(name, repository, folder):
             return None, last[-1] if last else "gh exited with status %d" % done.returncode
         return done.stdout, None
 
+    if not sources["branches"]:
+        return None
     listed, error = gh("api", "-X", "GET", "repos/%s/actions/artifacts" % repository,
-                       "-f", "name=" + name, "-f", "per_page=30")
+                       "-f", "name=" + name, "-f", "per_page=100")
     if listed is None:
         say("can't look for the artifact %s: %s" % (name, error))
         return None
@@ -323,28 +399,45 @@ def find_sample(name, repository, folder):
     except (ValueError, AttributeError):
         artifacts = []
     artifacts = sorted((a for a in artifacts if isinstance(a, dict) and a.get("name") == name
-                        and not a.get("expired") and (a.get("workflow_run") or {}).get("id")),
+                        and not a.get("expired") and _dig(a, "workflow_run", "id")),
                        key=lambda a: a.get("created_at") or "", reverse=True)
     for artifact in artifacts:
         run = artifact["workflow_run"]["id"]
+        details = None
+        why = _distrust(sources, artifact["workflow_run"], listed=True)
+        if why is None:
+            text, error = gh("api", "repos/%s/actions/runs/%s" % (repository, run))
+            try:
+                details = json.loads(text) if text is not None else None
+            except ValueError:
+                details = None
+            if isinstance(details, dict):
+                why = _distrust(sources, details)
+            else:
+                why = "its run can't be looked at (%s)" % (error or "GitHub's answer isn't a run")
+        if why:
+            say("the artifact %s of run %s isn't taken, as %s" % (name, run, why))
+            continue
         shutil.rmtree(folder, ignore_errors=True)
         _, error = gh("run", "download", str(run), "--repo", repository, "--name", name,
                       "--dir", folder)
         if error is None:
-            return run
+            return {"run": run, "branch": details["head_branch"], "event": details["event"]}
         say("can't download the artifact %s of run %s: %s" % (name, run, error))
     return None
 
 
-def reuse_sample(model, task, layout, print_, artifact, repository, work):
-    """The sample of the model kept by an earlier run as artifact, if there is
-    one and it is what this run would make (its record and fingerprint):
-    moved to DIR/samples; returns {file, run} or None."""
+def reuse_sample(model, task, layout, print_, artifact, repository, work, sources):
+    """The sample of the model kept by an earlier run as artifact, if a run
+    that this run takes samples from (sources: sample_sources()) kept one, and
+    it is what this run would make (its record and fingerprint): moved to
+    DIR/samples; returns {file, run, branch, event} or None."""
     from . import measure
     folder = os.path.join(work, "incoming", artifact)
-    run = find_sample(artifact, repository, folder)
-    if run is None:
+    made_by = find_sample(artifact, repository, folder, sources)
+    if made_by is None:
         return None
+    run = made_by["run"]
     name = os.path.basename(layout.observables(model))
     found = os.path.join(folder, name)
     record = os.path.join(folder, SAMPLE_RECORD)
@@ -369,7 +462,7 @@ def reuse_sample(model, task, layout, print_, artifact, repository, work):
     os.makedirs(os.path.dirname(target), exist_ok=True)
     shutil.move(found, target)
     shutil.rmtree(folder, ignore_errors=True)
-    return {"file": os.path.relpath(target, work), "run": run}
+    return dict(made_by, file=os.path.relpath(target, work))
 
 
 def pack(chains, settings):
@@ -466,9 +559,13 @@ def plan_run(work, models=(), events=None, fresh=False, any_stack=False):
     layout = graph.layout
     hours = chain_hours(plan, config, settings["speed"])
     repository = os.environ.get("GITHUB_REPOSITORY")
+    sources = sample_sources()
     if not fresh and not repository:
         say("not in a GitHub workflow ($GITHUB_REPOSITORY isn't set), so no sample kept by an "
             "earlier run is looked for")
+    elif not fresh and not sources["branches"]:
+        say("neither this run's branch ($GITHUB_REF) nor the default branch (in "
+            "$GITHUB_EVENT_PATH) is known, so no sample kept by an earlier run is looked for")
     from .fetch import sha256_of
     digests = {}
     for model in tested:
@@ -484,11 +581,12 @@ def plan_run(work, models=(), events=None, fresh=False, any_stack=False):
         artifact = SAMPLE_ARTIFACT % (model, print_)
         record["fingerprints"][model] = print_
         record["artifacts"][model] = artifact
-        if not fresh and repository:
-            reused = reuse_sample(model, task, layout, print_, artifact, repository, work)
+        if not fresh and repository and sources["branches"]:
+            reused = reuse_sample(model, task, layout, print_, artifact, repository, work,
+                                  sources)
             if reused:
-                say("%s: its sample was made by run %s (the artifact %s), so it isn't made again"
-                    % (model, reused["run"], artifact))
+                say("%s: its sample was made by run %s on %s (the artifact %s), so it isn't "
+                    "made again" % (model, reused["run"], reused["branch"], artifact))
                 record["reused"][model] = reused
                 continue
         # Its chains: a simulation, its reconstruction and the measurement of it
@@ -1075,8 +1173,7 @@ def report(work, parts=None, out=None):
     for model in drawn:
         if model in record["reused"]:
             notes.append("%s's sample was made by an earlier run, %s, of the same model, "
-                         "software and settings." % (model, _run_url(
-                             record["reused"][model]["run"])))
+                         "software and settings." % (model, _made_by(record["reused"][model])))
     line = speed_line(records, record["settings"]["speed"])
     if line:
         notes.append(line[0].upper() + line[1:] + ".")
@@ -1109,6 +1206,15 @@ def _run_url(run=None):
     return "%s/%s/actions/runs/%s" % (server, repository, run)
 
 
+def _made_by(reused):
+    """The run that made a reused sample ({run, branch, event}), for the
+    summaries: its address, and how and on which branch it ran."""
+    how = {"push": "a push to %s", "workflow_dispatch": "started by hand on %s"}.get(
+        reused.get("event"))
+    url = _run_url(reused["run"])
+    return "%s (%s)" % (url, how % reused["branch"]) if how and reused.get("branch") else url
+
+
 # ---------------------------------------------------------------------------
 # The command line
 
@@ -1130,7 +1236,7 @@ def plan_summary(record):
     for model in record["models"]:
         why = record["why"].get(model) or ""
         if model in record["reused"]:
-            sample = "made by an earlier run, %s" % _run_url(record["reused"][model]["run"])
+            sample = "made by an earlier run, %s" % _made_by(record["reused"][model])
         else:
             sample = "%d chains" % sum(1 for c in record["chains"] if c["model"] == model)
         lines.append("| `%s` | %s | %s |" % (model, "named" if why == "named"
